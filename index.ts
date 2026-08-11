@@ -5124,89 +5124,211 @@ app.post(
 
 //-------------------Companies Profiles and adding jobs---------------------------
 //---------------------------------------------------------------------------------
-// --- Create Company Profile (must be done before posting a job)
+
+// Type used for multiple uploaded company images
+type CompanyUploadedFiles = {
+  logo?: Express.Multer.File[];
+  banner?: Express.Multer.File[];
+};
+
+// --- Create Company Profile
+// Must be completed before posting a job
 app.post(
   "/companies",
-  authenticateToken,                       // ✅ must be logged in
-  uploadCompanyLogo.single("logo"),        // Attach the logo upload middleware
+  authenticateToken,
+
+  // Accept an optional logo and an optional banner image
+  uploadCompanyLogo.fields([
+    {
+      name: "logo",
+      maxCount: 1,
+    },
+    {
+      name: "banner",
+      maxCount: 1,
+    },
+  ]),
+
   asyncHandler(async (req: Request, res: Response) => {
-    const { name, description, location, industry } = req.body;
+    const {
+      name,
+      description,
+      location,
+      industry,
+      email,
+    } = req.body;
+
     const userId = req.user?.userId;
     const isAdmin = req.user?.isAdmin;
     const accountType = req.user?.accountType;
 
     if (!userId) {
-      return res.status(401).json({ error: "Unauthorized" });
+      return res.status(401).json({
+        error: "Unauthorized",
+      });
     }
 
+    // Email and images are optional.
     if (!name || !description || !location || !industry) {
-      return res.status(400).json({ error: "Missing required fields" });
+      return res.status(400).json({
+        error: "Missing required fields",
+      });
     }
 
-    // ✅ Only employer accounts (and admins) can create a company profile
+    // Only employer accounts and admins can create company profiles
     if (!isAdmin && accountType !== "employer") {
-      return res
-        .status(403)
-        .json({ error: "Only employer accounts can create company profiles." });
+      return res.status(403).json({
+        error: "Only employer accounts can create company profiles.",
+      });
     }
 
-    // Get logo URL from uploaded file
-    const logoUrl = req.file?.path || null;
-
-    // Check if the user already has a company
+    // Check whether the user already has a company
     const existingCompany = await query(
       "SELECT id FROM companies WHERE user_id = $1",
       [userId]
     );
 
     if (existingCompany.rows.length > 0) {
-      return res.status(400).json({ error: "You already have a company profile." });
+      return res.status(400).json({
+        error: "You already have a company profile.",
+      });
     }
+
+    const uploadedFiles = req.files as CompanyUploadedFiles | undefined;
+
+    // CloudinaryStorage normally provides the uploaded URL through file.path
+    const logoUrl =
+      uploadedFiles?.logo?.[0]?.path || null;
+
+    const bannerUrl =
+      uploadedFiles?.banner?.[0]?.path || null;
+
+    // Store null rather than an empty string when email is omitted
+    const emailValue =
+      typeof email === "string" && email.trim() !== ""
+        ? email.trim()
+        : null;
 
     try {
       const result = await query(
-        `INSERT INTO companies (user_id, name, description, location, industry, logo_url, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
-         RETURNING id, name, description, location, industry, logo_url`,
-        [userId, name, description, location, industry, logoUrl]
+        `INSERT INTO companies (
+          user_id,
+          name,
+          description,
+          location,
+          industry,
+          email,
+          logo_url,
+          banner_url,
+          created_at,
+          updated_at
+        )
+        VALUES (
+          $1,
+          $2,
+          $3,
+          $4,
+          $5,
+          $6,
+          $7,
+          $8,
+          NOW(),
+          NOW()
+        )
+        RETURNING
+          id,
+          user_id,
+          name,
+          description,
+          location,
+          industry,
+          email,
+          logo_url,
+          banner_url,
+          created_at,
+          updated_at`,
+        [
+          userId,
+          name.trim(),
+          description.trim(),
+          location.trim(),
+          industry.trim(),
+          emailValue,
+          logoUrl,
+          bannerUrl,
+        ]
       );
 
       const company = result.rows[0];
-      res.status(201).json(company);
+
+      return res.status(201).json(company);
     } catch (error) {
       console.error("Error creating company profile:", error);
-      res.status(500).json({ error: "Internal Server Error" });
+
+      return res.status(500).json({
+        error: "Internal Server Error",
+      });
     }
   })
 );
 
-
-
-// GET route to fetch company details by companyId
+// --- Get company details by companyId
 app.get(
   "/companies/:companyId",
   asyncHandler(async (req: Request, res: Response) => {
     const { companyId } = req.params;
 
+    const parsedCompanyId = Number(companyId);
+
+    if (
+      !Number.isInteger(parsedCompanyId) ||
+      parsedCompanyId <= 0
+    ) {
+      return res.status(400).json({
+        error: "Invalid Company ID",
+      });
+    }
+
     try {
       const result = await query(
-        `SELECT id, name, description, location, industry, logo_url,user_id, created_at, updated_at
-         FROM companies WHERE id = $1`,
-        [companyId]
+        `SELECT
+          id,
+          user_id,
+          name,
+          description,
+          location,
+          industry,
+          email,
+          logo_url,
+          banner_url,
+          created_at,
+          updated_at
+        FROM companies
+        WHERE id = $1`,
+        [parsedCompanyId]
       );
 
       if (result.rows.length === 0) {
-        return res.status(404).json({ error: "Company not found" });
+        return res.status(404).json({
+          error: "Company not found",
+        });
       }
 
       const company = result.rows[0];
-      res.status(200).json(company);
+
+      return res.status(200).json(company);
     } catch (error) {
       console.error("Error fetching company details:", error);
-      res.status(500).json({ error: "Internal Server Error" });
+
+      return res.status(500).json({
+        error: "Internal Server Error",
+      });
     }
   })
-); 
+);
+
+
+// --- Delete Company Route
 // --- Delete Company Route
 app.delete(
   "/companies/delete",
@@ -5216,6 +5338,8 @@ app.delete(
     const userId = req.user?.userId;
     const isAdmin = req.user?.isAdmin;
 
+    console.log("Delete company request:", { rawCompanyId: companyId, userId, isAdmin });
+
     if (!companyId) {
       return res.status(400).json({ error: "Company ID is required" });
     }
@@ -5224,11 +5348,17 @@ app.delete(
       return res.status(401).json({ error: "Unauthorized" });
     }
 
+    // Ensure numeric ID
+    const parsedCompanyId = parseInt(companyId, 10);
+    if (isNaN(parsedCompanyId)) {
+      return res.status(400).json({ error: "Invalid Company ID format" });
+    }
+
     try {
       // Get the company and its owner
       const companyResult = await query(
         "SELECT id, user_id FROM companies WHERE id = $1",
-        [companyId]
+        [parsedCompanyId]
       );
 
       if (companyResult.rows.length === 0) {
@@ -5236,6 +5366,7 @@ app.delete(
       }
 
       const company = companyResult.rows[0];
+      console.log("Company row for delete:", company);
 
       // ✅ Only the owner OR an admin can delete the company
       if (!isAdmin && company.user_id !== userId) {
@@ -5245,7 +5376,7 @@ app.delete(
       }
 
       // Proceed to delete the company from the database
-      await query("DELETE FROM companies WHERE id = $1", [companyId]);
+      await query("DELETE FROM companies WHERE id = $1", [parsedCompanyId]);
 
       res.status(200).json({ success: true, message: "Company successfully deleted." });
     } catch (error) {

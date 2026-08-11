@@ -9,37 +9,218 @@ const cors_1 = __importDefault(require("cors"));
 const bcrypt_1 = __importDefault(require("bcrypt"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const db_1 = require("./db");
+// ======= Admin: Import Indeed CSV -> jobs =======
 const multer_1 = __importDefault(require("multer"));
+const crypto_1 = __importDefault(require("crypto"));
+//import { parse as csvParse } from "csv-parse/sync";
+const sync_1 = require("csv-parse/sync");
 const BackendRoutes_1 = __importDefault(require("./adminbackend/BackendRoutes")); //--adminbackendroute
 const google_auth_library_1 = require("google-auth-library");
 const pg_1 = require("pg");
-const joi_1 = __importDefault(require("joi"));
 const express_rate_limit_1 = __importDefault(require("express-rate-limit"));
+//  Email Notifications
+const unsubscribeTokens_1 = require("./utils/unsubscribeTokens");
+const emailTemplates_1 = require("./src/emailTemplates");
+const unsubscribeTokens_2 = require("./utils/unsubscribeTokens");
+const jobRecommendations_1 = require("./src/services/jobRecommendations");
+const FRONTEND_BASE_URL = process.env.FRONTEND_BASE_URL || "https://ypropel.com";
+//--- Pathfinder
+const openai_1 = __importDefault(require("openai"));
+// Define the rate limiter middleware
+const limiter = (0, express_rate_limit_1.default)({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 2000, // allow 2000 requests per IP per 15 minutes
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: "Too many requests from this IP, please try again later.",
+});
+//-----------------------
+// index.ts or stripe setup file
+// @ts-ignore - Allow Stripe to use a newer API version than TypeScript definitions
+//const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
+//apiVersion: "2022-11-15",
+//});
+const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY, {
+    apiVersion: '2025-07-30.basil' // Use the exact API version you want
+});
+//-----------------
 const pool = new pg_1.Pool({
     connectionString: process.env.DATABASE_URL, // or your config
     // other config options if needed
 });
-const googleClient = new google_auth_library_1.OAuth2Client(process.env.GOOGLE_CLIENT_ID);
-const multerMemoryStorage = multer_1.default.memoryStorage();
-const uploadMemory = (0, multer_1.default)({ storage: multerMemoryStorage });
-//----------------
-const app = (0, express_1.default)();
-app.use((0, cors_1.default)({
-    origin: ["https://www.ypropel.com"], // Replace with your frontend URL
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    credentials: true,
-}));
+//------ Pathfinder
+const openai = new openai_1.default({
+    apiKey: process.env.OPENAI_API_KEY,
+});
 //--------------
-app.use(express_1.default.json());
+const googleClient = new google_auth_library_1.OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+//------------------------------------------------
+// --- CORS setup with correct origins whitelist ---
+const allowedOrigins = [
+    "https://ypropel-frontend.onrender.com",
+    "https://www.ypropel.com",
+];
+const corsOptions = {
+    origin: function (origin, callback) {
+        if (!origin || allowedOrigins.indexOf(origin) !== -1) {
+            callback(null, true);
+        }
+        else {
+            callback(new Error("Not allowed by CORS"));
+        }
+    },
+    credentials: true,
+};
+const app = (0, express_1.default)();
+app.use((0, cors_1.default)(corsOptions));
+//app.use(express.json());
+app.use((req, res, next) => {
+    const fullUrl = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
+    console.log(`${req.method} ${fullUrl}`);
+    if (req.originalUrl === "/webhooks/stripe") {
+        next(); // Skip JSON parsing for Stripe webhook
+    }
+    else {
+        express_1.default.json()(req, res, next); // Parse JSON for all other routes
+    }
+});
+//=====================================================================
+//------------------ Job Digest Email notifications cron ---------------
+//------- send job digest email triggered automatically - Cron job on render
+//---- It sends it in batches to members -------
+async function sendJobDigestToAllUsers(jobLimitPerUser = 10) {
+    // 🔢 How many users to email per cron run
+    const USER_BATCH_LIMIT = 500; // or 100/200/etc.
+    const usersRes = await (0, db_1.query)(`
+      SELECT u.id, u.email, u.name, u.job_alert_last_sent_at
+      FROM users u
+      LEFT JOIN email_preferences p ON p.user_id = u.id
+      WHERE u.email IS NOT NULL
+        AND u.email <> ''
+        -- ✅ respect unsubscribe: default TRUE, unless explicitly turned off
+        AND COALESCE(p.marketing_emails_enabled, TRUE) = TRUE
+        AND (
+          u.job_alert_last_sent_at IS NULL
+          OR u.job_alert_last_sent_at < NOW() - INTERVAL '1 day'
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM job_interest_events jie
+          WHERE jie.user_id = u.id
+        )
+      ORDER BY u.job_alert_last_sent_at NULLS FIRST, u.id
+      LIMIT $1
+    `, [USER_BATCH_LIMIT]);
+    const users = usersRes.rows;
+    if (!users.length) {
+        console.log("Job digest: no eligible users today.");
+        return {
+            totalUsers: 0,
+            emailsSent: 0,
+            failed: 0,
+            skippedNoRecommendations: 0,
+        };
+    }
+    let emailsSent = 0;
+    let failed = 0;
+    let skippedNoRecommendations = 0;
+    for (const user of users) {
+        try {
+            const recs = await (0, jobRecommendations_1.getJobRecommendationsForUser)(user.id, jobLimitPerUser);
+            // ⛔ No recommendations: skip, but DON'T update last_sent_at
+            if (!recs.length) {
+                skippedNoRecommendations++;
+                continue;
+            }
+            const unsubscribeToken = (0, unsubscribeTokens_2.generateUnsubscribeToken)(user.id);
+            const unsubscribeUrl = `${FRONTEND_BASE_URL}/unsubscribe?token=${unsubscribeToken}`;
+            const jobsHtml = recs
+                .map((job) => {
+                const jobUrl = `${FRONTEND_BASE_URL}/jobs/${job.id}`;
+                return `
+            <tr>
+              <td style="padding: 12px 0; border-bottom: 1px solid #eee;">
+                <div style="font-size:16px;font-weight:600;color:#0f172a;">${job.title}</div>
+                <div style="font-size:14px;color:#4b5563;">${job.company || ""}</div>
+                <div style="font-size:13px;color:#6b7280;">${job.location || ""}</div>
+                <div style="margin-top:8px;">
+                  <a href="${jobUrl}"
+                     style="display:inline-block;padding:8px 14px;background:#10b981;color:#fff;text-decoration:none;border-radius:6px;font-size:13px;">
+                    View job
+                  </a>
+                </div>
+              </td>
+            </tr>
+          `;
+            })
+                .join("");
+            const html = `
+        <div style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:600px;margin:0 auto;padding:24px;">
+          <h1 style="font-size:20px;color:#0f172a;margin-bottom:12px;">
+            New jobs based on what you viewed on YPropel
+          </h1>
+          <p style="font-size:14px;color:#4b5563;margin-bottom:16px;">
+            Hi ${user.name || ""}, here are some new opportunities similar to jobs you've looked at recently.
+          </p>
+
+          <table style="width:100%;border-collapse:collapse;">
+            ${jobsHtml}
+          </table>
+
+          <p style="font-size:12px;color:#9ca3af;margin-top:24px;">
+            You are receiving this because you interacted with jobs on YPropel.
+            To unsubscribe from these emails, click
+            <a href="${unsubscribeUrl}" style="color:#2563eb;">here</a>.
+          </p>
+        </div>
+      `;
+            console.log("Job digest: sending email to", user.id, user.email);
+            await (0, sendEmail_1.sendEmail)(user.email, "New jobs based on your interest on YPropel", html);
+            // ✅ Mark that this user got a digest now (only after successful send)
+            await (0, db_1.query)(`UPDATE users SET job_alert_last_sent_at = NOW() WHERE id = $1`, [user.id]);
+            emailsSent++;
+        }
+        catch (e) {
+            console.error("Failed to send digest to user:", user.id, e);
+            failed++;
+        }
+    }
+    return {
+        totalUsers: users.length,
+        emailsSent,
+        failed,
+        skippedNoRecommendations,
+    };
+}
+//----
+//--- Route  For Render / cron job: trigger job digests for all users
+app.post("/cron/email/job-digest", asyncHandler(async (req, res) => {
+    const headerSecret = req.headers["x-cron-secret"];
+    if (!process.env.CRON_SECRET) {
+        console.error("CRON_SECRET is not set in environment");
+        return res.status(500).json({ error: "CRON_SECRET not configured" });
+    }
+    if (headerSecret !== process.env.CRON_SECRET) {
+        return res.status(403).json({ error: "Forbidden" });
+    }
+    const { limit } = req.body || {};
+    const summary = await sendJobDigestToAllUsers(limit || 10);
+    return res.json({
+        success: true,
+        ...summary,
+    });
+}));
+//------------------- End of cron trigger route for job digest--------------------------------------
+//---------------------------------------------------------
 app.use("/admin", BackendRoutes_1.default); //--adminbackendroute
 const cloudinary_1 = require("cloudinary");
 const multer_storage_cloudinary_1 = require("multer-storage-cloudinary");
+// Cloudinary configuration
 cloudinary_1.v2.config({
     cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
     api_key: process.env.CLOUDINARY_API_KEY,
     api_secret: process.env.CLOUDINARY_API_SECRET,
 });
-//--------------
 const storage = new multer_storage_cloudinary_1.CloudinaryStorage({
     cloudinary: cloudinary_1.v2,
     params: async (req, file) => {
@@ -47,46 +228,391 @@ const storage = new multer_storage_cloudinary_1.CloudinaryStorage({
         return {
             folder: "ypropel-news",
             resource_type: isVideo ? "video" : "image",
-            allowed_formats: isVideo
-                ? ["mp4", "mov", "avi", "webm", "mkv"]
-                : ["jpg", "jpeg", "png"],
+            allowed_formats: isVideo ? ["mp4", "mov", "avi", "webm", "mkv"] : ["jpg", "jpeg", "png"],
         };
     },
 });
-//-----------------
+//----- cloud storage for companies logos
+const companyLogoStorage = new multer_storage_cloudinary_1.CloudinaryStorage({
+    cloudinary: cloudinary_1.v2,
+    params: async (req, file) => ({
+        folder: "company-logos",
+        resource_type: "image",
+        allowed_formats: ["jpg", "jpeg", "png"],
+    }),
+});
+const uploadCompanyLogo = (0, multer_1.default)({ storage: companyLogoStorage });
+//------
 const upload = (0, multer_1.default)({ storage });
+const multerMemoryStorage = multer_1.default.memoryStorage();
+const uploadMemory = (0, multer_1.default)({ storage: multerMemoryStorage });
+// ==== This part deleted as part of our work to allow companies to create
+//---- business accoutns as we realized it's already declared in cutom.d.ts file
+/*declare global {
+  namespace Express {
+    interface Request {
+      user?: { userId: number; email?: string; isAdmin?: boolean };
+    }
+  }
+}*/
+//==================================================================
 const port = 4000;
 const JWT_SECRET = process.env.JWT_SECRET || "your_jwt_secret_key";
 console.log("JWT_SECRET used:", JWT_SECRET === "your_jwt_secret_key"
     ? "DEFAULT SECRET (please set env JWT_SECRET!)"
     : "SECRET SET FROM ENV");
-//-------------------
-const authLimiter = (0, express_rate_limit_1.default)({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 10, // limit each IP to 10 requests per windowMs
-    message: "Too many requests from this IP, please try again later.",
-});
-//--------------------
-app.use("/uploads", express_1.default.static("uploads"));
 function asyncHandler(fn) {
     return function (req, res, next) {
         fn(req, res, next).catch(next);
     };
 }
-// Middleware for token authentication (use this for protected routes)
-const sendEmail_1 = require("./utils/sendEmail"); // ⬅️ make sure this is at the top of your file if not already
-// ----------- Password Reset Request Route -----------
-const googleLoginSchema = joi_1.default.object({
-    tokenId: joi_1.default.string().required(),
-});
-app.post("/auth/google-login", authLimiter, asyncHandler(async (req, res) => {
-    try {
-        const { error } = googleLoginSchema.validate(req.body);
-        if (error) {
-            return res.status(400).json({ error: error.details[0].message });
+class AuthError extends Error {
+    constructor(message, statusCode = 401) {
+        super(message);
+        this.statusCode = statusCode;
+    }
+}
+//------Middleware authenticate
+function authenticateToken(req, res, next) {
+    const authHeader = req.headers["authorization"];
+    const token = authHeader?.split(" ")[1];
+    if (!token) {
+        return next(new AuthError("No token provided", 401));
+    }
+    jsonwebtoken_1.default.verify(token, JWT_SECRET, (err, decoded) => {
+        if (err) {
+            return next(new AuthError("Invalid or expired token", 403));
         }
+        const payload = decoded;
+        req.user = {
+            userId: payload.userId,
+            email: payload.email,
+            isAdmin: payload.is_admin || false,
+            accountType: payload.account_type || "member", // 👈 NEW
+        };
+        next();
+    });
+}
+//----------------------------------
+// Import sendEmail utility here
+const sendEmail_1 = require("./utils/sendEmail");
+app.use(limiter);
+//-------------------------------
+function optionalAuthenticateToken(req, res, next) {
+    const authHeader = req.headers["authorization"];
+    const token = authHeader?.split(" ")[1];
+    if (!token)
+        return next();
+    jsonwebtoken_1.default.verify(token, JWT_SECRET, (err, decoded) => {
+        if (!err && decoded) {
+            const payload = decoded;
+            req.user = {
+                userId: payload.userId,
+                email: payload.email,
+                isAdmin: payload.is_admin || false,
+            };
+        }
+        next();
+    });
+}
+app.use(optionalAuthenticateToken); // <-- here, early middleware
+app.use(async (req, res, next) => {
+    try {
+        if (req.method !== "GET") {
+            return next();
+        }
+        const userId = req.user?.userId || null;
+        const visitDate = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+        const pageUrl = req.originalUrl || req.url;
+        // Skip logging for admin users
+        if (req.user?.isAdmin) {
+            return next();
+        }
+        // Get visitor IP (handle proxy headers and fallback)
+        const ipAddress = req.headers['x-forwarded-for']?.split(',')[0].trim() ||
+            req.socket.remoteAddress ||
+            null;
+        // Check if visit already logged for this user or IP, page, and date
+        // For logged-in users: check by user_id
+        // For guests: check by ip_address
+        const existsResult = userId
+            ? await (0, db_1.query)(`SELECT 1 FROM visitors WHERE user_id = $1 AND visit_date = $2 AND page_url = $3 LIMIT 1`, [userId, visitDate, pageUrl])
+            : ipAddress
+                ? await (0, db_1.query)(`SELECT 1 FROM visitors WHERE ip_address = $1 AND visit_date = $2 AND page_url = $3 LIMIT 1`, [ipAddress, visitDate, pageUrl])
+                : null;
+        if (!existsResult || existsResult.rowCount === 0) {
+            await (0, db_1.query)(`INSERT INTO visitors (user_id, visit_date, page_url, ip_address) VALUES ($1, $2, $3, $4)`, [userId, visitDate, pageUrl, ipAddress]);
+        }
+        next();
+    }
+    catch (error) {
+        console.error("Error logging visitor:", error);
+        next();
+    }
+});
+//================= Email Notifications and broadcast ===============/
+app.get("/unsubscribe", asyncHandler(async (req, res) => {
+    const token = req.query.token;
+    if (!token)
+        return res.status(400).send("Missing unsubscribe token.");
+    try {
+        const { userId } = (0, unsubscribeTokens_1.verifyUnsubscribeToken)(token);
+        await (0, db_1.query)(`INSERT INTO email_preferences (user_id, marketing_emails_enabled)
+         VALUES ($1, FALSE)
+         ON CONFLICT (user_id)
+         DO UPDATE SET marketing_emails_enabled = FALSE, updated_at = NOW()`, [userId]);
+        res.send(`
+        <html>
+          <body style="font-family: system-ui, sans-serif; text-align:center; padding:40px;">
+            <h2>You have been unsubscribed</h2>
+            <p>You will no longer receive marketing emails from YPropel.</p>
+          </body>
+        </html>
+      `);
+    }
+    catch (err) {
+        console.error("Unsubscribe error:", err);
+        res.status(400).send("Invalid or expired unsubscribe link.");
+    }
+}));
+// ------- ADMIN EMAIL BROADCAST --------------------
+app.post("/admin/email/broadcast", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Admins only" });
+    }
+    const { subject, htmlBody } = req.body;
+    if (!subject || !htmlBody) {
+        return res.status(400).json({ error: "subject and htmlBody required" });
+    }
+    // Get all users who have not unsubscribed
+    const { rows: users } = await (0, db_1.query)(`SELECT u.id, u.email, u.name
+   FROM users u
+   LEFT JOIN email_preferences p ON p.user_id = u.id
+   WHERE COALESCE(p.marketing_emails_enabled, TRUE) = TRUE
+     AND u.email IS NOT NULL
+     AND u.email = 'rania.a.omar@gmail.com'`);
+    let sent = 0;
+    let failed = 0;
+    for (const user of users) {
+        try {
+            const finalHtml = (0, emailTemplates_1.wrapWithUnsubscribe)(user.id, htmlBody);
+            await (0, sendEmail_1.sendEmail)(user.email, subject, finalHtml);
+            // Log email
+            await (0, db_1.query)(`INSERT INTO email_log (user_id, email, subject, template_name)
+           VALUES ($1, $2, $3, $4)`, [user.id, user.email, subject, "admin_broadcast"]);
+            sent++;
+        }
+        catch (error) {
+            console.error(`Failed to send to ${user.email}`, error);
+            failed++;
+        }
+    }
+    res.json({
+        success: true,
+        sent,
+        failed,
+        total: users.length,
+    });
+}));
+//------- Users Emails notificaitons and email handling based on user preference
+// Track job interest when a logged-in user views/clicks a job
+app.post("/jobs/:id/interest", authenticateToken, asyncHandler(async (req, res) => {
+    const userId = req.user.userId;
+    const jobId = parseInt(req.params.id, 10);
+    if (isNaN(jobId)) {
+        return res.status(400).json({ error: "Invalid job id" });
+    }
+    // Get job_type and category from jobs table
+    const jobRes = await (0, db_1.query)("SELECT job_type, category FROM jobs WHERE id = $1", [jobId]);
+    if (jobRes.rows.length === 0) {
+        return res.status(404).json({ error: "Job not found" });
+    }
+    const { job_type, category } = jobRes.rows[0];
+    // Insert interest (ignore if already exists)
+    await (0, db_1.query)(`INSERT INTO job_interest_events (user_id, job_id, job_type, category)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, job_id) DO NOTHING`, [userId, jobId, job_type, category]);
+    res.json({ success: true });
+}));
+//--------------------------------------
+// --- Admin: Test Only Route to send test job digest for ONE user Rania email ---
+app.post("/admin/email/job-digest/test", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Admins only" });
+    }
+    const { userId, limit } = req.body || {};
+    const uid = Number(userId);
+    if (!uid || !Number.isFinite(uid)) {
+        return res.status(400).json({ error: "userId is required and must be a number" });
+    }
+    // 1) Fetch user
+    const userRes = await (0, db_1.query)("SELECT id, name, email, email_unsubscribed FROM users WHERE id = $1 LIMIT 1", [uid]);
+    if (userRes.rows.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+    }
+    const user = userRes.rows[0];
+    if (user.email_unsubscribed) {
+        return res.json({
+            success: true,
+            message: "User is unsubscribed. No email sent.",
+        });
+    }
+    // 2) Get recommendations
+    const recs = await (0, jobRecommendations_1.getJobRecommendationsForUser)(uid, limit || 10);
+    if (recs.length === 0) {
+        return res.json({
+            success: true,
+            message: "No recommendations for this user (no interest history or no matching jobs).",
+        });
+    }
+    // 3) Build email HTML
+    const unsubscribeToken = (0, unsubscribeTokens_2.generateUnsubscribeToken)(user.id);
+    const unsubscribeUrl = `${FRONTEND_BASE_URL}/unsubscribe?token=${unsubscribeToken}`;
+    const jobsHtml = recs
+        .map((job) => {
+        const jobUrl = `${FRONTEND_BASE_URL}/jobs/${job.id}`;
+        return `
+          <tr>
+            <td style="padding: 12px 0; border-bottom: 1px solid #eee;">
+              <div style="font-size:16px;font-weight:600;color:#0f172a;">${job.title}</div>
+              <div style="font-size:14px;color:#4b5563;">${job.company || ""}</div>
+              <div style="font-size:13px;color:#6b7280;">${job.location || ""}</div>
+              <div style="margin-top:8px;">
+                <a href="${jobUrl}"
+                   style="display:inline-block;padding:8px 14px;background:#10b981;color:#fff;text-decoration:none;border-radius:6px;font-size:13px;">
+                  View job
+                </a>
+              </div>
+            </td>
+          </tr>
+        `;
+    })
+        .join("");
+    const html = `
+      <div style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:600px;margin:0 auto;padding:24px;">
+        <h1 style="font-size:20px;color:#0f172a;margin-bottom:12px;">
+          New jobs based on what you viewed on YPropel
+        </h1>
+        <p style="font-size:14px;color:#4b5563;margin-bottom:16px;">
+          Hi ${user.name || ""}, here are some new opportunities similar to jobs you've looked at recently.
+        </p>
+
+        <table style="width:100%;border-collapse:collapse;">
+          ${jobsHtml}
+        </table>
+
+        <p style="font-size:12px;color:#9ca3af;margin-top:24px;">
+          You’re receiving this because you have a YPropel account and interacted with job listings.
+          If you’d like to stop receiving these emails, you can
+          <a href="${unsubscribeUrl}" style="color:#2563eb;">unsubscribe here</a>.
+        </p>
+      </div>
+    `;
+    const subject = "New jobs for you on YPropel";
+    await (0, sendEmail_1.sendEmail)(user.email, subject, html);
+    res.json({
+        success: true,
+        message: `Sent job digest to ${user.email}`,
+        sentTo: user.email,
+        recommendationsCount: recs.length,
+    });
+}));
+//---------------------
+// ============================
+// Send Job Digest to *ALL* Users based on their their jobs views
+// ===========Send Digest triggered by Admin only =================
+app.post("/email/job-digest/send-all", asyncHandler(async (req, res) => {
+    // Admin-only security check
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Admins only" });
+    }
+    // 1) Get all users who are NOT unsubscribed
+    const usersRes = await (0, db_1.query)(`
+      SELECT id, email, name 
+      FROM users
+      WHERE email_unsubscribed = FALSE
+      `);
+    const users = usersRes.rows;
+    if (users.length === 0) {
+        return res.json({ success: true, message: "No eligible users" });
+    }
+    let sentCount = 0;
+    let failCount = 0;
+    for (const user of users) {
+        try {
+            const recs = await (0, jobRecommendations_1.getJobRecommendationsForUser)(user.id, 10);
+            if (recs.length === 0) {
+                continue; // no recommendations, skip but not an error
+            }
+            // Build email HTML
+            const FRONTEND_BASE_URL = process.env.FRONTEND_BASE_URL || "https://ypropel.com";
+            const unsubscribeToken = (0, unsubscribeTokens_2.generateUnsubscribeToken)(user.id);
+            const unsubscribeUrl = `${FRONTEND_BASE_URL}/unsubscribe?token=${unsubscribeToken}`;
+            const jobsHtml = recs
+                .map((job) => {
+                const jobUrl = `${FRONTEND_BASE_URL}/jobs/${job.id}`;
+                return `
+              <tr>
+                <td style="padding: 12px 0; border-bottom: 1px solid #eee;">
+                  <div style="font-size:16px;font-weight:600;color:#0f172a;">${job.title}</div>
+                  <div style="font-size:14px;color:#4b5563;">${job.company || ""}</div>
+                  <div style="font-size:13px;color:#6b7280;">${job.location || ""}</div>
+                  <div style="margin-top:8px;">
+                    <a href="${jobUrl}"
+                       style="display:inline-block;padding:8px 14px;background:#10b981;color:#fff;text-decoration:none;border-radius:6px;font-size:13px;">
+                      View job
+                    </a>
+                  </div>
+                </td>
+              </tr>
+            `;
+            })
+                .join("");
+            const html = `
+          <div style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:600px;margin:0 auto;padding:24px;">
+            <h1 style="font-size:20px;color:#0f172a;margin-bottom:12px;">
+              New jobs based on what you viewed on YPropel
+            </h1>
+            <p style="font-size:14px;color:#4b5563;margin-bottom:16px;">
+              Hi ${user.name || ""}, here are some new opportunities similar to jobs you've looked at recently.
+            </p>
+
+            <table style="width:100%;border-collapse:collapse;">
+              ${jobsHtml}
+            </table>
+
+            <p style="font-size:12px;color:#9ca3af;margin-top:24px;">
+              You are receiving this because you interacted with jobs on YPropel.
+              To unsubscribe, click
+              <a href="${unsubscribeUrl}" style="color:#2563eb;">here</a>.
+            </p>
+          </div>
+        `;
+            await (0, sendEmail_1.sendEmail)(user.email, "New jobs based on your interest on YPropel", html);
+            sentCount++;
+        }
+        catch (e) {
+            console.error("Failed to send digest to user:", user.id, e);
+            failCount++;
+        }
+    }
+    res.json({
+        success: true,
+        totalUsers: users.length,
+        emailsSent: sentCount,
+        failed: failCount,
+    });
+}));
+//------------------------------------------------------
+//===================== End of emails notification and broadcast =============
+// Begin your full original route handlers here exactly as you sent them:
+// ------ Google OAuth login
+app.post("/auth/google-login", asyncHandler(async (req, res) => {
+    try {
         const { tokenId } = req.body;
-        console.log("GOOGLE_CLIENT_ID used:", process.env.GOOGLE_CLIENT_ID);
+        if (!tokenId) {
+            return res.status(400).json({ error: "tokenId is required" });
+        }
         const ticket = await googleClient.verifyIdToken({
             idToken: tokenId,
             audience: process.env.GOOGLE_CLIENT_ID,
@@ -105,17 +631,25 @@ app.post("/auth/google-login", authLimiter, asyncHandler(async (req, res) => {
             // Create a dummy password hash for Google OAuth users
             const dummyPassword = "google_oauth_dummy_password_" + Date.now();
             const dummyPasswordHash = await bcrypt_1.default.hash(dummyPassword, 10);
-            // Insert new user with dummy password hash to satisfy NOT NULL constraint
-            const insertRes = await (0, db_1.query)(`INSERT INTO users (name, email, photo_url, password_hash, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, NOW(), NOW())
-           RETURNING *`, [name, email, picture || null, dummyPasswordHash]);
+            // 👇 NEW: set account_type explicitly for new Google users
+            const insertRes = await (0, db_1.query)(`INSERT INTO users (name, email, photo_url, password_hash, account_type, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+           RETURNING *`, [name, email, picture || null, dummyPasswordHash, "member"] // Google signups = member by default
+            );
             user = insertRes.rows[0];
         }
         else {
             user = existingUserRes.rows[0];
         }
+        // 👇 If old users have NULL account_type, treat them as "member"
+        const accountType = user.account_type || "member";
         // Sign JWT token
-        const token = jsonwebtoken_1.default.sign({ userId: user.id, email: user.email, is_admin: user.is_admin || false }, JWT_SECRET, { expiresIn: "7d" });
+        const token = jsonwebtoken_1.default.sign({
+            userId: user.id,
+            email: user.email,
+            is_admin: user.is_admin,
+            account_type: accountType,
+        }, JWT_SECRET, { expiresIn: "7d" });
         res.json({ user, token, isNewUser: existingUserRes.rows.length === 0 });
     }
     catch (error) {
@@ -123,16 +657,12 @@ app.post("/auth/google-login", authLimiter, asyncHandler(async (req, res) => {
         res.status(500).json({ error: "Internal Server Error" });
     }
 }));
-//----------------------forget Password route------------------
-const forgotPasswordSchema = joi_1.default.object({
-    email: joi_1.default.string().email().required(),
-});
-app.post("/auth/forgot-password", authLimiter, asyncHandler(async (req, res) => {
-    const { error } = forgotPasswordSchema.validate(req.body);
-    if (error) {
-        return res.status(400).json({ error: error.details[0].message });
-    }
+// --- Forgot password
+app.post("/auth/forgot-password", asyncHandler(async (req, res) => {
     const { email } = req.body;
+    if (!email) {
+        return res.status(400).json({ error: "Email is required" });
+    }
     const result = await (0, db_1.query)("SELECT * FROM users WHERE email = $1", [email]);
     if (result.rows.length === 0) {
         return res.status(404).json({ error: "No account found with this email" });
@@ -140,29 +670,16 @@ app.post("/auth/forgot-password", authLimiter, asyncHandler(async (req, res) => 
     const user = result.rows[0];
     const token = jsonwebtoken_1.default.sign({
         userId: user.id,
-        email: user.email, // Optional, but helpful
-        is_admin: user.is_admin, // ✅ Required for admin access on frontend
+        email: user.email,
+        is_admin: user.is_admin,
     }, JWT_SECRET, { expiresIn: "1h" });
-    const resetLink = `https://www.ypropel.com/reset-password?token=${token}`;
+    const resetLink = `http://localhost:3000/reset-password?token=${token}`;
     await (0, sendEmail_1.sendEmail)(email, "Reset your YPropel password", `<p>You requested a password reset.</p><p><a href="${resetLink}">Click here to reset your password</a></p>`);
     res.json({ message: "Password reset email sent" });
 }));
-//--------------------------------------------------------
-//--------------------Reset password route---------------
-const resetPasswordSchema = joi_1.default.object({
-    token: joi_1.default.string().required(),
-    newPassword: joi_1.default.string().min(8).required(), // Enforce min length (adjust as needed)
-});
-app.post("/auth/reset-password", authLimiter, asyncHandler(async (req, res) => {
-    const { error } = resetPasswordSchema.validate(req.body);
-    if (error) {
-        return res.status(400).json({ error: error.details[0].message });
-    }
+// --- Reset password
+app.post("/auth/reset-password", asyncHandler(async (req, res) => {
     const { token, newPassword } = req.body;
-    // const { error } = resetPasswordSchema.validate(req.body);
-    // if (error) {
-    //  return res.status(400).json({ error: error.details[0].message }); 
-    //}
     if (!token || !newPassword) {
         return res.status(400).json({ error: "Token and new password are required" });
     }
@@ -180,41 +697,20 @@ app.post("/auth/reset-password", authLimiter, asyncHandler(async (req, res) => {
         res.status(400).json({ error: "Invalid or expired reset token." });
     }
 }));
-class AuthError extends Error {
-    constructor(message, statusCode = 401) {
-        super(message);
-        this.statusCode = statusCode;
-    }
-}
-function authenticateToken(req, res, next) {
-    const authHeader = req.headers["authorization"];
-    const token = authHeader?.split(" ")[1];
-    if (!token) {
-        return next(new AuthError("No token provided", 401));
-    }
-    jsonwebtoken_1.default.verify(token, JWT_SECRET, (err, decoded) => {
-        if (err) {
-            return next(new AuthError("Invalid or expired token", 403));
-        }
-        const payload = decoded;
-        req.user = {
-            userId: payload.userId,
-            email: payload.email,
-            isAdmin: payload.is_admin || false,
-        };
-        next();
-    });
-}
-//---------------------------------------
+// --- Signup for users and companies (business)
+// --- Signup
 const defaultProfilePhotos = [
     "https://res.cloudinary.com/denggbgma/image/upload/v<version>/ypropel-users/default-profile1.png",
 ];
 async function signupHandler(req, res) {
-    const { name, email, password, title, university, major, experience_level, skills, company, courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url, } = req.body;
+    const { name, email, password, title, university, major, experience_level, skills, company, courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url, accountType = "member", // 👈 NEW: "member" | "employer"
+     } = req.body;
     if (!name || !email || !password) {
         return res.status(400).json({ error: "Name, email, and password are required" });
     }
-    // Assign a random default photo if none provided or empty
+    if (!["member", "employer"].includes(accountType)) {
+        return res.status(400).json({ error: "Invalid accountType" });
+    }
     let photoUrlToUse = photo_url;
     if (!photoUrlToUse || photoUrlToUse.trim() === "") {
         photoUrlToUse =
@@ -227,9 +723,13 @@ async function signupHandler(req, res) {
         }
         const hashedPassword = await bcrypt_1.default.hash(password, 10);
         const result = await (0, db_1.query)(`INSERT INTO users 
-      (name, email, password_hash, title, university, major, experience_level, skills, company, courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url, created_at, updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, NOW(), NOW())
-      RETURNING id, name, email, title, university, major, experience_level, skills, company, courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url`, [
+        (name, email, password_hash, title, university, major, experience_level, skills, company,
+         courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
+         account_type, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16, NOW(), NOW())
+       RETURNING id, name, email, title, university, major, experience_level, skills, company,
+                 courses_completed, country, birthdate, volunteering_work, projects_completed,
+                 photo_url, account_type, is_admin`, [
             name,
             email,
             hashedPassword,
@@ -245,11 +745,15 @@ async function signupHandler(req, res) {
             volunteering_work || null,
             projects_completed || null,
             photoUrlToUse,
+            accountType, // 👈 NEW
         ]);
         const user = result.rows[0];
-        const token = jsonwebtoken_1.default.sign({ userId: user.id, email: user.email }, JWT_SECRET, {
-            expiresIn: "7d",
-        });
+        const token = jsonwebtoken_1.default.sign({
+            userId: user.id,
+            email: user.email,
+            is_admin: user.is_admin, // will be false for normal signups
+            account_type: user.account_type, // "member" or "employer"
+        }, JWT_SECRET, { expiresIn: "7d" });
         res.status(201).json({ user, token });
     }
     catch (error) {
@@ -257,7 +761,8 @@ async function signupHandler(req, res) {
         res.status(500).json({ error: error.message || "Unknown error" });
     }
 }
-//--------------
+// --- Signin
+// --- Signin
 async function signinHandler(req, res) {
     const { email, password } = req.body;
     if (!email || !password) {
@@ -273,23 +778,25 @@ async function signinHandler(req, res) {
         if (!passwordMatch) {
             return res.status(401).json({ error: "Invalid email or password" });
         }
-        // ✅ Updated: includes is_admin in the JWT payload
+        const accountType = user.account_type || "member"; // 👈 safe default
         const token = jsonwebtoken_1.default.sign({
             userId: user.id,
             email: user.email,
-            is_admin: user.is_admin, // ✅ <-- Added
+            is_admin: user.is_admin,
+            account_type: accountType,
         }, JWT_SECRET, { expiresIn: "7d" });
         const { password_hash, ...userData } = user;
-        res.json({ user: userData, token });
+        res.json({ user: { ...userData, account_type: accountType }, token });
     }
     catch (error) {
         console.error("Error signing in user:", error);
         res.status(500).json({ error: error.message || "Unknown error" });
     }
 }
-// Register routes
+// --- Register signup and signin routes
 app.post("/auth/signup", asyncHandler(signupHandler));
 app.post("/auth/signin", asyncHandler(signinHandler));
+//----------------------Routes---------------------------
 // -------- Protected route to get current user's profile ---------
 app.get("/users/me", authenticateToken, asyncHandler(async (req, res) => {
     const userId = req.user?.userId;
@@ -297,9 +804,9 @@ app.get("/users/me", authenticateToken, asyncHandler(async (req, res) => {
     if (!userId)
         return res.status(401).json({ error: "Unauthorized" });
     const result = await (0, db_1.query)(`SELECT id, name, email, title, university, major, experience_level, skills, company,
-   courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
-   is_premium
-   FROM users WHERE id = $1`, [userId]);
+       courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
+       is_premium, is_company_premium, subscription_id
+   FROM users    WHERE id = $1`, [userId]);
     if (result.rows.length === 0) {
         return res.status(404).json({ error: "User not found" });
     }
@@ -631,7 +1138,7 @@ app.post("/pending_majors", authenticateToken, asyncHandler(async (req, res) => 
     const result = await (0, db_1.query)(`INSERT INTO pending_majors (name, submitted_by) VALUES ($1, $2) RETURNING *`, [name.trim(), userId]);
     res.status(201).json(result.rows[0]);
 }));
-//-----Routes to get experience level for drop down in edite profile
+//-----Routes to get experience level for drop down in edit profile
 // GET all standard experience levels
 app.get("/standard_experience_levels", asyncHandler(async (req, res) => {
     const result = await (0, db_1.query)(`SELECT id, level_name FROM standard_experience_levels ORDER BY id`);
@@ -1234,7 +1741,7 @@ app.get("/users/search", authenticateToken, async (req, res) => {
         res.status(500).json({ error: "Internal server error" });
     }
 });
-//---------------------------------------
+//------------
 app.get("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
     const userId = parseInt(req.params.id, 10);
     if (isNaN(userId)) {
@@ -1306,9 +1813,28 @@ app.delete("/study-circles/:id", authenticateToken, async (req, res) => {
     }
 });
 //---------------------------------------------------------------------------------
+//-------------Majors list route
+app.get("/api/majors", async (req, res) => {
+    try {
+        const limit = parseInt(req.query.limit) || 100;
+        const offset = parseInt(req.query.offset) || 0;
+        const baseQuery = `FROM majors`;
+        const queryParams = [];
+        // Get total count
+        const countResult = await (0, db_1.query)(`SELECT COUNT(*) ${baseQuery}`, queryParams);
+        const totalCount = parseInt(countResult.rows[0].count, 10);
+        // Get paged results
+        queryParams.push(limit);
+        queryParams.push(offset);
+        const dataResult = await (0, db_1.query)(`SELECT id, name, description, popular_universities, cover_photo_url ${baseQuery} ORDER BY name LIMIT $${queryParams.length - 1} OFFSET $${queryParams.length}`, queryParams);
+        res.json({ totalCount, majors: dataResult.rows });
+    }
+    catch (error) {
+        console.error("Error fetching majors:", error);
+        res.status(500).json({ error: "Failed to fetch majors" });
+    }
+});
 //---------PitchPoint Video---------
-// GET /api/videos - list all videos with counts
-// GET /api/videos - list all videos with counts
 app.get("/api/videos", asyncHandler(async (req, res) => {
     const videosRes = await (0, db_1.query)(`
       SELECT 
@@ -1352,7 +1878,7 @@ app.post("/api/videos", authenticateToken, asyncHandler(async (req, res) => {
        VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING *`, [userId, title, description || null, video_url, category || null]);
     res.status(201).json(insertRes.rows[0]);
 }));
-//---------------
+// POST /api/videos/:id/like - toggle like
 // POST /api/videos/:id/like - toggle like
 app.post("/api/videos/:id/like", authenticateToken, asyncHandler(async (req, res) => {
     const videoId = parseInt(req.params.id);
@@ -1841,6 +2367,7 @@ app.post("/admin/summer-programs", async (req, res) => {
         res.status(500).json({ error: "Server error" });
     }
 });
+//-------------Delete pre-college summer program by Admin------
 app.delete("/admin/summer-programs/:id", authenticateToken, asyncHandler(async (req, res) => {
     if (!req.user?.isAdmin) {
         return res.status(403).json({ error: "Access denied. Admins only." });
@@ -1915,7 +2442,6 @@ app.get("/job-fairs", async (req, res) => {
         res.status(500).json({ error: "Server error" });
     }
 });
-//--------get US states and cities for Job fair drop down list in for Admin
 app.get("/us-states", async (req, res) => {
     try {
         const result = await (0, db_1.query)("SELECT name, abbreviation FROM us_states ORDER BY name ASC");
@@ -2212,8 +2738,230 @@ app.delete("/admin/jobs/:id", authenticateToken, asyncHandler(async (req, res) =
     }
     res.json({ message: "Job deleted successfully" });
 }));
-// Public: Get all active jobs for users
-// Public: Get all active jobs, optionally filtered by job_type
+//==================== Admin upload CSV file to add jobs ==================
+//------------------------- Admin only --------------------------------
+// ================== Admin CSV Import: Indeed/Apify ===================
+const uploadCsv = (0, multer_1.default)({ storage: multer_1.default.memoryStorage() });
+function sha1(s) {
+    return crypto_1.default.createHash("sha1").update(s).digest("hex");
+}
+// Very simple category guesser from title.
+function categorizeTitle(title) {
+    const t = (title || "").toLowerCase();
+    if (t.includes("software") || t.includes("developer") || t.includes("engineer"))
+        return "Software Engineering";
+    if (t.includes("data") && (t.includes("analyst") || t.includes("science")))
+        return "Data / Analytics";
+    if (t.includes("marketing") || t.includes("growth") || t.includes("brand"))
+        return "Marketing";
+    if (t.includes("social media") || t.includes("content"))
+        return "Social Media";
+    if (t.includes("finance") || t.includes("accounting"))
+        return "Finance";
+    if (t.includes("sales") || t.includes("business development"))
+        return "Sales";
+    if (t.includes("product manager") || t.includes("product management"))
+        return "Product Management";
+    if (t.includes("design") || t.includes("ux") || t.includes("ui"))
+        return "Design";
+    if (t.includes("hr") || t.includes("recruit"))
+        return "HR / Recruiting";
+    if (t.includes("biology") || t.includes("lab") || t.includes("research"))
+        return "Research";
+    if (t.includes("intern"))
+        return "Internship";
+    return "General";
+}
+// Split "City, ST, Country" or similar
+function splitLocation(raw) {
+    const val = (raw || "").trim();
+    if (!val)
+        return { city: null, state: null, country: null, label: "" };
+    if (/^remote$/i.test(val))
+        return { city: null, state: null, country: "Remote", label: "Remote" };
+    const parts = val.split(",").map((p) => p.trim()).filter(Boolean);
+    let city = null;
+    let state = null;
+    let country = null;
+    if (parts.length === 3) {
+        [city, state, country] = parts;
+    }
+    else if (parts.length === 2) {
+        [city, state] = parts;
+        if (!/^[A-Za-z]{2}$/.test(state)) {
+            country = state;
+            state = null;
+        }
+        else {
+            country = "United States";
+        }
+    }
+    else if (parts.length === 1) {
+        country = parts[0];
+    }
+    return { city, state, country, label: val };
+}
+// Ensure company exists
+async function getOrCreateCompanyByName(name, ownerUserId) {
+    const nm = (name || "").trim();
+    if (!nm)
+        return { id: null, name: null };
+    const existing = await (0, db_1.query)(`SELECT id, name FROM companies WHERE LOWER(name) = LOWER($1) LIMIT 1`, [nm]);
+    if (existing?.rows?.length)
+        return existing.rows[0];
+    const ins = await (0, db_1.query)(`INSERT INTO companies (name, user_id, created_at) VALUES ($1, $2, NOW()) RETURNING id, name`, [nm, ownerUserId]);
+    return ins.rows[0];
+}
+app.post("/admin/import/indeed", authenticateToken, uploadCsv.single("file"), asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin)
+        return res.status(403).json({ error: "Admins only" });
+    if (!req.file)
+        return res.status(400).json({ error: "CSV file is required (field name 'file')." });
+    let rows = [];
+    try {
+        rows = (0, sync_1.parse)(req.file.buffer.toString("utf8"), {
+            columns: true,
+            skip_empty_lines: true,
+            trim: true,
+        });
+    }
+    catch (err) {
+        console.error("CSV parse error:", err);
+        return res.status(400).json({ error: "Invalid CSV format." });
+    }
+    console.log(`📄 Parsed ${rows.length} rows from CSV.`);
+    if (rows[0]) {
+        console.log("🔎 First row keys:", Object.keys(rows[0]));
+        console.log("🔎 First row sample:", rows[0]);
+    }
+    let inserted = 0;
+    let skippedExisting = 0;
+    let failed = 0;
+    const failReasons = [];
+    let rowIndex = 0;
+    for (const originalRow of rows) {
+        rowIndex++;
+        // 🔥 FIX: Remove BOM (﻿) from header keys
+        const r = {};
+        for (const [key, value] of Object.entries(originalRow)) {
+            const cleanKey = key.replace(/^\uFEFF/, ""); // strip BOM
+            r[cleanKey] = value;
+        }
+        try {
+            const title = (r["positionName"] || r["title"] || "").toString().trim();
+            const companyName = (r["company"] || "").toString().trim();
+            const applyUrl = (r["externalApplyLink"] || r["apply_url"] || r["url"] || "").toString().trim();
+            const internshipFlagRaw = (r["jobType/1"] ?? "").toString().toLowerCase();
+            const locationRaw = (r["location"] || "").toString().trim();
+            const salary = (r["salary"] || "").toString().trim();
+            const postedAtRaw = (r["postedAt"] || "").toString().trim();
+            const isExpiredRaw = (r["isExpired"] || "").toString().toLowerCase();
+            console.log(`\n----- Row ${rowIndex} -----`);
+            console.log("cleaned row:", r);
+            console.log("derived fields:", {
+                title,
+                companyName,
+                applyUrl,
+                internshipFlagRaw,
+                locationRaw,
+                salary,
+                postedAtRaw,
+                isExpiredRaw,
+            });
+            // Required fields
+            if (!title || !applyUrl) {
+                console.log(`⏭️  Row ${rowIndex} FAILED: missing title or applyUrl`);
+                failed++;
+                failReasons.push({ row: r, reason: "Missing required title/applyUrl" });
+                continue;
+            }
+            // dedupe logic
+            const sourceJobId = sha1(`${title}::${companyName}::${applyUrl}`);
+            const check = await (0, db_1.query)(`SELECT 1 FROM jobs WHERE source_job_id = $1 OR apply_url = $2 LIMIT 1`, [sourceJobId, applyUrl]);
+            if (check?.rows?.length) {
+                console.log(`⏭️  Row ${rowIndex} SKIPPED: duplicate job`);
+                skippedExisting++;
+                continue;
+            }
+            // detect job type
+            let job_type = "entry_level";
+            if (["true", "1", "yes", "internship"].includes(internshipFlagRaw))
+                job_type = "internship";
+            const tLower = title.toLowerCase();
+            if (job_type !== "internship") {
+                if (tLower.includes("intern"))
+                    job_type = "internship";
+                else if (tLower.includes("hourly"))
+                    job_type = "hourly";
+            }
+            // active/expired
+            const is_active = !["true", "1", "yes"].includes(isExpiredRaw);
+            // posted_at parsing
+            let posted_at = new Date();
+            const tryDate = Date.parse(postedAtRaw);
+            if (!Number.isNaN(tryDate))
+                posted_at = new Date(tryDate);
+            // location split
+            const { city, state, country, label } = splitLocation(locationRaw);
+            const locationLabel = label || (job_type === "hourly" ? "Onsite" : "Remote");
+            // category
+            const category = categorizeTitle(title);
+            // ensure company
+            const company = await getOrCreateCompanyByName(companyName, req.user.userId);
+            const company_id = company?.id ?? null;
+            console.log("🟢 Inserting job:", {
+                title,
+                companyName,
+                applyUrl,
+                job_type,
+                posted_at,
+                is_active,
+            });
+            await (0, db_1.query)(`INSERT INTO jobs
+            (title, description, category, company, location, requirements, apply_url,
+             posted_by, posted_at, is_active, expires_at, salary, job_type,
+             country, state, city, source_job_id, status, company_id, plan_type, is_featured)
+           VALUES
+            ($1, $2, $3, $4, $5, $6, $7,
+             $8, $9, $10, NOW() + INTERVAL '30 days', $11, $12,
+             $13, $14, $15, $16, 'published', $17, 'free', FALSE)`, [
+                title,
+                r["description"] || r["full_description"] || null,
+                category,
+                companyName || null,
+                locationLabel,
+                null, // requirements
+                applyUrl,
+                req.user.userId,
+                posted_at,
+                is_active,
+                salary || null,
+                job_type,
+                country || (locationLabel === "Remote" ? "United States" : null),
+                state || null,
+                city || null,
+                sourceJobId,
+                company_id,
+            ]);
+            inserted++;
+            console.log(`✅ Row ${rowIndex}: INSERTED`);
+        }
+        catch (err) {
+            console.error(`❌ Row ${rowIndex} import failed:`, err?.message || err);
+            failed++;
+            failReasons.push({ row: r, reason: err?.message || "unknown" });
+        }
+    }
+    console.log(`\n=== IMPORT SUMMARY ===`);
+    console.log("Inserted:", inserted);
+    console.log("SkippedExisting:", skippedExisting);
+    console.log("Failed:", failed);
+    console.log("======================\n");
+    return res.json({ success: true, inserted, skippedExisting, failed, total: rows.length, failReasons });
+}));
+// ================== end CSV Import ===================================
+//======================================================================
+//-------------- Public route get all job liting to users -------------------
 app.get("/jobs", asyncHandler(async (req, res) => {
     const { job_type, country, state, city, category } = req.query;
     let queryStr = `
@@ -2254,6 +3002,26 @@ app.get("/jobs", asyncHandler(async (req, res) => {
     const result = await (0, db_1.query)(queryStr, params);
     res.json(result.rows);
 }));
+//--------get single job detials page
+// ---- Public route: get ONE job by id
+app.get("/jobs/:id", asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+        return res.status(400).json({ error: "Invalid job id" });
+    }
+    const sql = `
+      SELECT jobs.*, us_states.name AS state_name
+      FROM jobs
+      LEFT JOIN us_states ON jobs.state = us_states.abbreviation
+      WHERE jobs.is_active = TRUE AND jobs.id = $1
+      LIMIT 1
+    `;
+    const result = await (0, db_1.query)(sql, [id]);
+    if (result.rows.length === 0) {
+        return res.status(404).json({ error: "Job not found" });
+    }
+    return res.json(result.rows[0]);
+}));
 //--------get job categories for the fitler drop down for public 
 app.get("/job-categories", asyncHandler(async (req, res) => {
     const result = await (0, db_1.query)("SELECT id, name FROM job_categories ORDER BY name");
@@ -2261,7 +3029,6 @@ app.get("/job-categories", asyncHandler(async (req, res) => {
 }));
 //---------------------
 //----------Delete Job Fairs by Admin
-// ✅ DELETE /admin/job-fairs/:id
 app.delete("/admin/job-fairs/:id", authenticateToken, asyncHandler(async (req, res) => {
     if (!req.user?.isAdmin) {
         return res.status(403).json({ error: "Admins only" });
@@ -2280,7 +3047,6 @@ app.delete("/admin/job-fairs/:id", authenticateToken, asyncHandler(async (req, r
 }));
 //--------------------------------------
 //-------Add articles by Admin backend
-// POST /admin/articles — Create a new article (admin only)
 app.get("/admin/articles", authenticateToken, asyncHandler(async (req, res) => {
     if (!req.user?.isAdmin) {
         return res.status(403).json({ error: "Admins only" });
@@ -2302,6 +3068,8 @@ app.post("/admin/articles", authenticateToken, asyncHandler(async (req, res) => 
        VALUES ($1, $2, $3, $4, NOW()) RETURNING *`, [title, content, cover_image || null, req.user.userId]);
     res.status(201).json(result.rows[0]);
 }));
+//----- importentry level jobs route-(main route code is in AdminRoutes.tsx-
+//app.use("/admin", adminBackendRouter);
 //--------Add added articles lists to admin page so they can edit and delete
 app.put("/admin/articles/:id", authenticateToken, asyncHandler(async (req, res) => {
     const articleId = parseInt(req.params.id);
@@ -2392,8 +3160,1236 @@ app.get('/articles/:id/likes', authenticateToken, asyncHandler(async (req, res) 
         userLiked: userLikedResult.rows.length > 0,
     });
 }));
-//---------------------------
+//------------------------------------------------------------------
+//======================= Admin Reports routes =====================
+app.get("/reports/members/new", authenticateToken, asyncHandler(async (req, res) => {
+    //--Check if is-admin
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+    const date = req.query.date;
+    if (!date)
+        return res.status(400).json({ error: "Date is required" });
+    // Count new users who signed up on that date (using created_at timestamp with date range)
+    const result = await (0, db_1.query)(`SELECT COUNT(*) FROM users 
+       WHERE created_at >= $1::date AND created_at < ($1::date + INTERVAL '1 day')`, [date]);
+    const newMembersCount = parseInt(result.rows[0].count, 10);
+    res.json({ newMembersCount });
+}));
+/*app.get(
+  "/reports/visitors",
+  authenticateToken,
+  asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+      return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+
+    const date = req.query.date as string;
+    if (!date) return res.status(400).json({ error: "Date is required" });
+
+    // Total visits from members
+    const visitorsFromMembersResult = await query(
+      `SELECT COUNT(*) AS count
+       FROM visitors
+       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
+         AND user_id IS NOT NULL`,
+      [date]
+    );
+
+    // Total visits from guests
+    const visitorsFromGuestsResult = await query(
+      `SELECT COUNT(*) AS count
+       FROM visitors
+       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
+         AND user_id IS NULL`,
+      [date]
+    );
+
+    // Unique member visits
+    const uniqueMemberVisitsResult = await query(
+      `SELECT COUNT(DISTINCT user_id) AS unique_count
+       FROM visitors
+       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
+         AND user_id IS NOT NULL`,
+      [date]
+    );
+
+    // Unique guest visits - assuming you log 'ip_address' or similar for guests
+    const uniqueGuestVisitsResult = await query(
+      `SELECT COUNT(DISTINCT ip_address) AS unique_guest_count
+       FROM visitors
+       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
+         AND user_id IS NULL`,
+      [date]
+    );
+
+    res.json({
+      visitorsFromMembers: Number(visitorsFromMembersResult.rows[0].count) || 0,
+      visitorsFromGuests: Number(visitorsFromGuestsResult.rows[0].count) || 0,
+      uniqueMemberVisits: Number(uniqueMemberVisitsResult.rows[0].unique_count) || 0,
+      uniqueGuestVisits: Number(uniqueGuestVisitsResult.rows[0].unique_guest_count) || 0, // new field
+    });
+  })
+); */
+app.get("/reports/visitors", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+    const { date, from, to } = req.query;
+    let where = "";
+    let params = [];
+    if (date) {
+        where = "visit_date = $1::date";
+        params = [date];
+    }
+    else if (from || to) {
+        where = `
+        visit_date >= COALESCE($1::date, (now() - interval '30 days')::date)
+        AND visit_date <= COALESCE($2::date, now()::date)
+      `;
+        params = [from || null, to || null];
+    }
+    else {
+        where = "visit_date >= (now() - interval '30 days')::date";
+        params = [];
+    }
+    const visitorsFromMembers = await (0, db_1.query)(`SELECT COUNT(*)::int AS count
+       FROM visitors
+       WHERE ${where} AND user_id IS NOT NULL`, params);
+    const visitorsFromGuests = await (0, db_1.query)(`SELECT COUNT(*)::int AS count
+       FROM visitors
+       WHERE ${where} AND user_id IS NULL`, params);
+    const uniqueMemberVisits = await (0, db_1.query)(`SELECT COUNT(DISTINCT user_id)::int AS unique_count
+       FROM visitors
+       WHERE ${where} AND user_id IS NOT NULL`, params);
+    const uniqueGuestVisits = await (0, db_1.query)(`SELECT COUNT(DISTINCT ip_address)::int AS unique_guest_count
+       FROM visitors
+       WHERE ${where} AND user_id IS NULL`, params);
+    // Guests only — per-URL totals + unique IPs
+    const topGuestUrls = await (0, db_1.query)(`SELECT
+          COALESCE(page_url,'/') AS page_url,
+          COUNT(*)::int AS total_visits,
+          COUNT(DISTINCT ip_address)::int AS unique_guest_visits
+       FROM visitors
+       WHERE ${where} AND user_id IS NULL
+       GROUP BY COALESCE(page_url,'/')
+       ORDER BY unique_guest_visits DESC, total_visits DESC
+       LIMIT 100`, params);
+    res.json({
+        visitorsFromMembers: visitorsFromMembers.rows[0]?.count ?? 0,
+        visitorsFromGuests: visitorsFromGuests.rows[0]?.count ?? 0,
+        uniqueMemberVisits: uniqueMemberVisits.rows[0]?.unique_count ?? 0,
+        uniqueGuestVisits: uniqueGuestVisits.rows[0]?.unique_guest_count ?? 0,
+        topGuestUrls: topGuestUrls.rows, // [{ page_url, total_visits, unique_guest_visits }]
+    });
+}));
+// -------------------------
+app.get("/reports/members", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+    const { date, from, to } = req.query;
+    // ---- 1) Total members (all-time) ----
+    const countResult = await (0, db_1.query)("SELECT COUNT(*)::int AS cnt FROM users");
+    const totalMembers = countResult.rows[0]?.cnt ?? 0;
+    // ---- 2) New members in selected day or range ----
+    let newWhere = "";
+    let newParams = [];
+    if (date) {
+        newWhere = "created_at::date = $1::date";
+        newParams = [date];
+    }
+    else if (from || to) {
+        newWhere = `
+        created_at::date >= COALESCE($1::date, (now() - interval '30 days')::date)
+        AND created_at::date <= COALESCE($2::date, now()::date)
+      `;
+        newParams = [from || null, to || null];
+    }
+    else {
+        // default last 30 days
+        newWhere = "created_at >= (now() - interval '30 days')";
+        newParams = [];
+    }
+    const newMembersSql = `SELECT COUNT(*)::int AS cnt FROM users WHERE ${newWhere}`;
+    const newMembersResult = await (0, db_1.query)(newMembersSql, newParams);
+    const newMembersCount = newMembersResult.rows[0]?.cnt ?? 0;
+    // ---- 3) Members list ordered by newest sign-up first (all-time) ----
+    // (If you prefer to filter this list by the selected range, replace WHERE TRUE with newWhere and pass newParams)
+    const membersResult = await (0, db_1.query)(`SELECT id, name, email, created_at
+       FROM users
+       WHERE TRUE
+       ORDER BY created_at DESC NULLS LAST`, []);
+    res.json({
+        totalMembers,
+        newMembersCount, // <— added field
+        members: membersResult.rows,
+    });
+}));
+//---------------Companies and Jobs posts reports------------------
+// ====================== COMPANIES: DAILY CREATED ======================
+app.get("/reports/companies/daily", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+    const { from, to } = req.query;
+    const sql = `
+      SELECT
+        date_trunc('day', created_at)::date AS day,
+        COUNT(*)::int                       AS companies
+      FROM companies
+      WHERE created_at::date >= COALESCE($1::date, (now() - interval '30 days')::date)
+        AND created_at::date <= COALESCE($2::date, now()::date)
+      GROUP BY 1
+      ORDER BY 1 ASC
+    `;
+    const result = await (0, db_1.query)(sql, [from || null, to || null]);
+    res.json(result.rows);
+}));
+// ====================== HELPERS (paid vs free CASE) ======================
+const paidCase = `
+  CASE
+    WHEN (COALESCE(NULLIF(TRIM(LOWER(j.plan_type)), ''), 'free') <> 'free')
+      OR (j.is_featured IS TRUE)
+    THEN 1 ELSE 0
+  END
+`;
+// NOTE: jobs considered only if active and within [from,to] by posted_at
+const jobsDateFilter = `
+  j.is_active IS TRUE
+  AND j.posted_at::date >= COALESCE($1::date, (now() - interval '30 days')::date)
+  AND j.posted_at::date <= COALESCE($2::date, now()::date)
+`;
+// ====================== JOBS Report: PER COMPANY (FREE vs PAID) ======================
+app.get("/reports/companies/jobs-by-company", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+    // UPDATE your existing /reports/companies/jobs-by-company handler body:
+    const { from, to, q } = req.query;
+    const nameFilter = q ? `AND c.name ILIKE '%' || $3 || '%'` : ``;
+    const sql = `
+  SELECT
+    c.id                                   AS company_id,
+    c.name                                 AS company_name,
+    COUNT(*)::int                          AS total_jobs,
+    SUM(${paidCase})::int                  AS paid_jobs,
+    SUM(1 - ${paidCase})::int              AS free_jobs,
+    MIN(j.posted_at)                       AS first_job_posted_at,
+    MAX(j.posted_at)                       AS last_job_posted_at,
+    COALESCE(cjl.free_jobs_used, 0)::int   AS free_jobs_used_total
+  FROM jobs j
+  JOIN companies c ON c.id = j.company_id
+  LEFT JOIN company_job_limit cjl ON cjl.company_id = c.id
+  WHERE ${jobsDateFilter}
+  ${nameFilter}
+  GROUP BY c.id, c.name, cjl.free_jobs_used
+  ORDER BY total_jobs DESC, paid_jobs DESC
+`;
+    const params = [from || null, to || null];
+    if (q)
+        params.push(q);
+    const result = await (0, db_1.query)(sql, params);
+    res.json(result.rows);
+}));
+// ======================Companies JOBS: DAILY SPLIT report (TOTAL / FREE / PAID) ======================
+app.get("/reports/companies/jobs-daily", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+    const { from, to } = req.query;
+    const sql = `
+      SELECT
+        date_trunc('day', j.posted_at)::date AS day,
+        COUNT(*)::int                        AS total_jobs,
+        SUM(${paidCase})::int                AS paid_jobs,
+        SUM(1 - ${paidCase})::int            AS free_jobs
+      FROM jobs j
+      WHERE ${jobsDateFilter}
+      GROUP BY 1
+      ORDER BY 1 ASC
+    `;
+    const result = await (0, db_1.query)(sql, [from || null, to || null]);
+    res.json(result.rows);
+}));
+// ===== SUMMARY: companies & jobs (admin vs non-admin) within [from,to] + ALL-TIME COMPANY TOTALS =====
+app.get("/reports/companies/summary", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Access denied. Admins only." });
+    }
+    const { from, to } = req.query;
+    // Treat NULL dates as "today" so rows aren't dropped by the range filter.
+    const companiesDateExpr = `COALESCE(c.created_at::date, now()::date)`;
+    const jobsDateExpr = `COALESCE(j.posted_at::date, now()::date)`;
+    // "Paid" definition (your original logic).
+    const paidCase = `
+      CASE
+        WHEN (COALESCE(NULLIF(TRIM(LOWER(j.plan_type)), ''), 'free') <> 'free')
+             OR (j.is_featured IS TRUE)
+        THEN 1 ELSE 0
+      END
+    `;
+    // --- Companies summary (RANGE) ---
+    const companiesRangeSql = `
+      SELECT
+        SUM(CASE WHEN COALESCE(u_owner.is_admin, FALSE) THEN 1 ELSE 0 END)::int AS companies_admin,
+        SUM(CASE WHEN COALESCE(u_owner.is_admin, FALSE) THEN 0 ELSE 1 END)::int AS companies_non_admin
+      FROM companies c
+      LEFT JOIN users u_owner ON u_owner.id = c.user_id
+      WHERE ${companiesDateExpr} >= COALESCE($1::date, (now() - interval '30 days')::date)
+        AND ${companiesDateExpr} <= COALESCE($2::date, now()::date)
+    `;
+    // --- Companies summary (ALL-TIME, no date filter) ---
+    const companiesAllTimeSql = `
+      SELECT
+        SUM(CASE WHEN COALESCE(u_owner.is_admin, FALSE) THEN 1 ELSE 0 END)::int AS companies_admin_all_time,
+        SUM(CASE WHEN COALESCE(u_owner.is_admin, FALSE) THEN 0 ELSE 1 END)::int AS companies_non_admin_all_time
+      FROM companies c
+      LEFT JOIN users u_owner ON u_owner.id = c.user_id
+    `;
+    // --- Jobs summary (RANGE) ---
+    // Admin job = (poster is admin) OR (company owner is admin)
+    const jobsSql = `
+      SELECT
+        SUM(CASE WHEN (COALESCE(u_poster.is_admin, FALSE) OR COALESCE(u_owner.is_admin, FALSE)) AND ${paidCase}=1 THEN 1 ELSE 0 END)::int AS paid_jobs_admin,
+        SUM(CASE WHEN (COALESCE(u_poster.is_admin, FALSE) OR COALESCE(u_owner.is_admin, FALSE)) AND ${paidCase}=0 THEN 1 ELSE 0 END)::int AS free_jobs_admin,
+        SUM(CASE WHEN NOT (COALESCE(u_poster.is_admin, FALSE) OR COALESCE(u_owner.is_admin, FALSE)) AND ${paidCase}=1 THEN 1 ELSE 0 END)::int AS paid_jobs_non_admin,
+        SUM(CASE WHEN NOT (COALESCE(u_poster.is_admin, FALSE) OR COALESCE(u_owner.is_admin, FALSE)) AND ${paidCase}=0 THEN 1 ELSE 0 END)::int AS free_jobs_non_admin
+      FROM jobs j
+      LEFT JOIN users     u_poster ON u_poster.id = j.posted_by
+      LEFT JOIN companies c        ON c.id = j.company_id
+      LEFT JOIN users     u_owner  ON u_owner.id = c.user_id
+      WHERE ${jobsDateExpr} >= COALESCE($1::date, (now() - interval '30 days')::date)
+        AND ${jobsDateExpr} <= COALESCE($2::date, now()::date)
+        AND j.is_active IS TRUE
+    `;
+    const [companiesRangeRes, companiesAllTimeRes, jobsRes] = await Promise.all([
+        (0, db_1.query)(companiesRangeSql, [from || null, to || null]),
+        (0, db_1.query)(companiesAllTimeSql),
+        (0, db_1.query)(jobsSql, [from || null, to || null]),
+    ]);
+    const cRange = companiesRangeRes.rows[0] || { companies_admin: 0, companies_non_admin: 0 };
+    const cAll = companiesAllTimeRes.rows[0] || { companies_admin_all_time: 0, companies_non_admin_all_time: 0 };
+    const j = jobsRes.rows[0] || {
+        paid_jobs_admin: 0,
+        free_jobs_admin: 0,
+        paid_jobs_non_admin: 0,
+        free_jobs_non_admin: 0,
+    };
+    res.json({
+        // RANGE totals (respect the selected date period)
+        non_admin: {
+            companies_created: cRange.companies_non_admin,
+            paid_jobs: j.paid_jobs_non_admin,
+            free_jobs: j.free_jobs_non_admin,
+        },
+        admin: {
+            companies_created: cRange.companies_admin,
+            paid_jobs: j.paid_jobs_admin,
+            free_jobs: j.free_jobs_admin,
+        },
+        // ALL-TIME company totals (ignore date filter) — useful to display alongside the range
+        all_time_companies: {
+            non_admin: cAll.companies_non_admin_all_time,
+            admin: cAll.companies_admin_all_time,
+            total: (cAll.companies_admin_all_time || 0) + (cAll.companies_non_admin_all_time || 0),
+        },
+    });
+}));
+//----------end of companies reports
+//-------------------------------------------------------------------------
 //------------------------END of Admin BackEnd routes----------------------------
+//================= Amazon Affiliate YPropel shop ===================
+// PUBLIC: list categories
+app.get("/shop/categories", asyncHandler(async (req, res) => {
+    try {
+        const r = await (0, db_1.query)(`
+      SELECT id, slug, name, description
+      FROM shop_categories
+      ORDER BY name ASC
+    `);
+        res.json(r.rows);
+    }
+    catch (e) {
+        console.error("[SHOP] categories failed:", e?.message || e);
+        res.status(500).json({ error: "Failed to load categories" });
+    }
+}));
+// PUBLIC: list products by category slug
+app.get("/shop/products", asyncHandler(async (req, res) => {
+    const { category } = req.query; // slug
+    if (!category)
+        return res.status(400).json({ error: "category (slug) is required" });
+    try {
+        const r = await (0, db_1.query)(`
+      SELECT p.id, p.title, p.note, p.price_text, p.image_url, p.affiliate_url
+      FROM shop_products p
+      JOIN shop_categories c ON c.id = p.category_id
+      WHERE c.slug = $1
+        AND p.is_active = TRUE
+      ORDER BY p.created_at DESC NULLS LAST
+      `, [String(category)]);
+        res.json(r.rows);
+    }
+    catch (e) {
+        console.error("[SHOP] products list failed:", e?.message || e);
+        res.status(500).json({ error: "Failed to load products" });
+    }
+}));
+// ADMIN: create product
+app.post("/admin/shop/products", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user?.isAdmin) {
+        return res.status(403).json({ error: "Admins only" });
+    }
+    const { category_slug, title, note, price_text, image_url, affiliate_url } = req.body || {};
+    if (!category_slug || !title || !image_url || !affiliate_url) {
+        return res.status(400).json({ error: "category_slug, title, image_url, affiliate_url are required" });
+    }
+    try {
+        const cat = await (0, db_1.query)(`SELECT id FROM shop_categories WHERE slug = $1`, [category_slug]);
+        if (cat.rowCount === 0)
+            return res.status(400).json({ error: "Invalid category_slug" });
+        console.log("[SHOP] insert attempt", {
+            by: req.user.userId,
+            category_slug,
+            title,
+            has_note: !!note,
+            has_price_text: !!price_text,
+            image_url,
+            affiliate_url,
+        });
+        const ins = await (0, db_1.query)(`
+        INSERT INTO shop_products
+          (category_id, title, note, price_text, image_url, affiliate_url, is_active, created_at)
+        VALUES
+          ($1, $2, $3, $4, $5, $6, TRUE, NOW())
+        RETURNING id
+        `, [cat.rows[0].id, title, note || null, price_text || null, image_url, affiliate_url]);
+        console.log("[SHOP] insert OK id=", ins.rows[0].id);
+        res.status(201).json({ success: true, id: ins.rows[0].id });
+    }
+    catch (e) {
+        console.error("[SHOP] insert failed:", e?.message || e);
+        res.status(500).json({ error: "Failed to create product" });
+    }
+}));
+// --- Create Company Profile
+// Must be completed before posting a job
+app.post("/companies", authenticateToken, 
+// Accept an optional logo and an optional banner image
+uploadCompanyLogo.fields([
+    {
+        name: "logo",
+        maxCount: 1,
+    },
+    {
+        name: "banner",
+        maxCount: 1,
+    },
+]), asyncHandler(async (req, res) => {
+    const { name, description, location, industry, email, } = req.body;
+    const userId = req.user?.userId;
+    const isAdmin = req.user?.isAdmin;
+    const accountType = req.user?.accountType;
+    if (!userId) {
+        return res.status(401).json({
+            error: "Unauthorized",
+        });
+    }
+    // Email and images are optional.
+    if (!name || !description || !location || !industry) {
+        return res.status(400).json({
+            error: "Missing required fields",
+        });
+    }
+    // Only employer accounts and admins can create company profiles
+    if (!isAdmin && accountType !== "employer") {
+        return res.status(403).json({
+            error: "Only employer accounts can create company profiles.",
+        });
+    }
+    // Check whether the user already has a company
+    const existingCompany = await (0, db_1.query)("SELECT id FROM companies WHERE user_id = $1", [userId]);
+    if (existingCompany.rows.length > 0) {
+        return res.status(400).json({
+            error: "You already have a company profile.",
+        });
+    }
+    const uploadedFiles = req.files;
+    // CloudinaryStorage normally provides the uploaded URL through file.path
+    const logoUrl = uploadedFiles?.logo?.[0]?.path || null;
+    const bannerUrl = uploadedFiles?.banner?.[0]?.path || null;
+    // Store null rather than an empty string when email is omitted
+    const emailValue = typeof email === "string" && email.trim() !== ""
+        ? email.trim()
+        : null;
+    try {
+        const result = await (0, db_1.query)(`INSERT INTO companies (
+          user_id,
+          name,
+          description,
+          location,
+          industry,
+          email,
+          logo_url,
+          banner_url,
+          created_at,
+          updated_at
+        )
+        VALUES (
+          $1,
+          $2,
+          $3,
+          $4,
+          $5,
+          $6,
+          $7,
+          $8,
+          NOW(),
+          NOW()
+        )
+        RETURNING
+          id,
+          user_id,
+          name,
+          description,
+          location,
+          industry,
+          email,
+          logo_url,
+          banner_url,
+          created_at,
+          updated_at`, [
+            userId,
+            name.trim(),
+            description.trim(),
+            location.trim(),
+            industry.trim(),
+            emailValue,
+            logoUrl,
+            bannerUrl,
+        ]);
+        const company = result.rows[0];
+        return res.status(201).json(company);
+    }
+    catch (error) {
+        console.error("Error creating company profile:", error);
+        return res.status(500).json({
+            error: "Internal Server Error",
+        });
+    }
+}));
+// --- Get company details by companyId
+app.get("/companies/:companyId", asyncHandler(async (req, res) => {
+    const { companyId } = req.params;
+    const parsedCompanyId = Number(companyId);
+    if (!Number.isInteger(parsedCompanyId) ||
+        parsedCompanyId <= 0) {
+        return res.status(400).json({
+            error: "Invalid Company ID",
+        });
+    }
+    try {
+        const result = await (0, db_1.query)(`SELECT
+          id,
+          user_id,
+          name,
+          description,
+          location,
+          industry,
+          email,
+          logo_url,
+          banner_url,
+          created_at,
+          updated_at
+        FROM companies
+        WHERE id = $1`, [parsedCompanyId]);
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Company not found",
+            });
+        }
+        const company = result.rows[0];
+        return res.status(200).json(company);
+    }
+    catch (error) {
+        console.error("Error fetching company details:", error);
+        return res.status(500).json({
+            error: "Internal Server Error",
+        });
+    }
+}));
+// --- Delete Company Route
+// --- Delete Company Route
+app.delete("/companies/delete", authenticateToken, // ✅ must be logged in
+asyncHandler(async (req, res) => {
+    const { companyId } = req.body; // Only need companyId now
+    const userId = req.user?.userId;
+    const isAdmin = req.user?.isAdmin;
+    console.log("Delete company request:", { rawCompanyId: companyId, userId, isAdmin });
+    if (!companyId) {
+        return res.status(400).json({ error: "Company ID is required" });
+    }
+    if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    // Ensure numeric ID
+    const parsedCompanyId = parseInt(companyId, 10);
+    if (isNaN(parsedCompanyId)) {
+        return res.status(400).json({ error: "Invalid Company ID format" });
+    }
+    try {
+        // Get the company and its owner
+        const companyResult = await (0, db_1.query)("SELECT id, user_id FROM companies WHERE id = $1", [parsedCompanyId]);
+        if (companyResult.rows.length === 0) {
+            return res.status(404).json({ error: "Company not found." });
+        }
+        const company = companyResult.rows[0];
+        console.log("Company row for delete:", company);
+        // ✅ Only the owner OR an admin can delete the company
+        if (!isAdmin && company.user_id !== userId) {
+            return res
+                .status(403)
+                .json({ error: "You do not have permission to delete this company." });
+        }
+        // Proceed to delete the company from the database
+        await (0, db_1.query)("DELETE FROM companies WHERE id = $1", [parsedCompanyId]);
+        res.status(200).json({ success: true, message: "Company successfully deleted." });
+    }
+    catch (error) {
+        console.error("Error deleting company:", error);
+        res.status(500).json({ error: "Internal Server Error" });
+    }
+}));
+// Get all jobs posted by the company and display it on the page for user (owner)
+app.get("/companies/:companyId/jobs", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ error: "User not authenticated" });
+    }
+    const { companyId } = req.params;
+    if (!companyId) {
+        return res.status(400).json({ error: "Company ID is required" });
+    }
+    const parsedCompanyId = parseInt(companyId, 10);
+    if (isNaN(parsedCompanyId)) {
+        return res.status(400).json({ error: "Invalid Company ID format" });
+    }
+    const userId = req.user.userId;
+    const isAdmin = req.user.isAdmin;
+    // ✅ Ensure this company belongs to the logged-in user (unless admin)
+    const companyOwnerRes = await (0, db_1.query)("SELECT user_id FROM companies WHERE id = $1", [parsedCompanyId]);
+    if (companyOwnerRes.rows.length === 0) {
+        return res.status(404).json({ error: "Company not found" });
+    }
+    const ownerId = companyOwnerRes.rows[0].user_id;
+    if (!isAdmin && ownerId !== userId) {
+        return res.status(403).json({ error: "You are not allowed to view these jobs." });
+    }
+    // ✅ Deactivate expired jobs before returning list
+    await (0, db_1.query)(`
+      UPDATE jobs
+      SET is_active = false
+      WHERE expires_at IS NOT NULL AND expires_at < NOW() AND is_active = true
+    `);
+    console.log("Deactivating expired jobs before returning company jobs...");
+    const result = await (0, db_1.query)("SELECT * FROM jobs WHERE company_id = $1 ORDER BY posted_at DESC", [parsedCompanyId]);
+    res.json(result.rows);
+}));
+app.post("/companies/post-job", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ error: "User not authenticated" });
+    }
+    const { accountType, isAdmin, userId } = {
+        accountType: req.user.accountType,
+        isAdmin: req.user.isAdmin,
+        userId: req.user.userId,
+    };
+    // ✅ Only employer accounts (and admins) can post jobs
+    if (!isAdmin && accountType !== "employer") {
+        return res
+            .status(403)
+            .json({ error: "Only employer accounts can post jobs." });
+    }
+    const { title, description, category, location, requirements, applyUrl, salary, jobType, country, state, city, planType, } = req.body;
+    const posted_by = userId;
+    if (!title || !description || !category || !jobType || !applyUrl || !location || !country || !state || !city || !planType) {
+        return res.status(400).json({ error: "All required fields must be filled." });
+    }
+    const ALLOWED_PLANS = ["free", "pay_per_post", "subscription"];
+    if (!ALLOWED_PLANS.includes(planType)) {
+        return res.status(400).json({ error: "Invalid plan type." });
+    }
+    const ALLOWED_LOCATIONS = ["Remote", "Onsite", "Hybrid"];
+    if (!ALLOWED_LOCATIONS.includes(location)) {
+        return res.status(400).json({ error: "Invalid location value. Allowed: Remote, Onsite, Hybrid" });
+    }
+    // Get company info
+    const companyResult = await (0, db_1.query)("SELECT id, name FROM companies WHERE user_id = $1", [posted_by]);
+    if (companyResult.rows.length === 0) {
+        return res.status(400).json({ error: "User is not associated with a company." });
+    }
+    const { id: company_id, name: companyName } = companyResult.rows[0];
+    // Fetch company premium status from users table
+    const userResult = await (0, db_1.query)("SELECT is_company_premium FROM users WHERE id = $1", [posted_by]);
+    const isCompanyPremium = userResult.rows[0]?.is_company_premium ?? false;
+    // Restrict free plan to only one active job if NOT premium
+    if (planType === "free" && !isCompanyPremium) {
+        const existingJob = await (0, db_1.query)("SELECT id FROM jobs WHERE company_id = $1 AND is_active = true AND plan_type = 'free'", [company_id]);
+        if (existingJob.rows.length > 0) {
+            return res.status(400).json({
+                error: "You can have only one active free job post under the free plan. Delete current post or switch to paid plan.",
+            });
+        }
+    }
+    // Set expiration based on plan type
+    let expiresAt = null;
+    const now = new Date();
+    if (planType === "free") {
+        expiresAt = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000); // 2 days
+    }
+    else if (planType === "pay_per_post") {
+        expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000); // 30 days
+    }
+    else if (planType === "subscription") {
+        expiresAt = null; // No expiration for subscription jobs
+    }
+    try {
+        const result = await (0, db_1.query)(`INSERT INTO jobs
+          (title, description, category, company_id, company, location, requirements, apply_url, salary, job_type, country, state, city, expires_at, is_active, plan_type)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, true, $15)
+         RETURNING *`, [
+            title,
+            description,
+            category,
+            company_id,
+            companyName,
+            location,
+            requirements,
+            applyUrl,
+            salary,
+            jobType,
+            country,
+            state,
+            city,
+            expiresAt,
+            planType,
+        ]);
+        res.status(201).json({
+            success: true,
+            job: result.rows[0],
+            companyId: company_id,
+        });
+    }
+    catch (error) {
+        console.error("Error creating job:", error);
+        res.status(500).json({ error: "Internal Server Error" });
+    }
+}));
+app.delete("/companies/jobs/:jobId", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ error: "User not authenticated" });
+    }
+    const { jobId } = req.params; // Get jobId from the request parameters
+    console.log("Deleting job with ID:", jobId); // Log jobId for debugging
+    // Ensure the job belongs to the logged-in user's company
+    const companyResult = await (0, db_1.query)("SELECT company_id FROM jobs WHERE id = $1", [jobId]);
+    if (companyResult.rows.length === 0) {
+        return res.status(404).json({ error: "Job not found" });
+    }
+    const companyId = companyResult.rows[0].company_id;
+    console.log("Company ID associated with the job:", companyId); // Log the companyId for debugging
+    // Ensure the user is authorized to delete the job
+    const userCompanyResult = await (0, db_1.query)("SELECT id AS company_id FROM companies WHERE user_id = $1", [req.user.userId]);
+    if (userCompanyResult.rows.length === 0 || userCompanyResult.rows[0].company_id !== companyId) {
+        return res.status(403).json({ error: "User is not authorized to delete this job" });
+    }
+    // Delete the job
+    await (0, db_1.query)("DELETE FROM jobs WHERE id = $1", [jobId]);
+    res.status(200).json({ message: "Job deleted successfully" });
+}));
+//------Route to display all companies profiles to users (public)
+app.get("/companies", asyncHandler(async (req, res) => {
+    try {
+        const result = await (0, db_1.query)(`SELECT id, name, industry, location, description, logo_url FROM companies ORDER BY created_at DESC`);
+        res.status(200).json(result.rows);
+    }
+    catch (error) {
+        console.error("Error fetching companies:", error);
+        res.status(500).json({ error: "Internal server error" });
+    }
+}));
+//-------Payment for jobs ---------
+//----------allow company users pay per job post
+app.post("/payment/create-checkout-session", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    const { accountType, isAdmin } = req.user;
+    // ✅ Only employer accounts (and admins) can buy job posting plans
+    if (!isAdmin && accountType !== "employer") {
+        return res
+            .status(403)
+            .json({ error: "Only employer accounts can purchase job plans." });
+    }
+    const session = await stripe.checkout.sessions.create({
+        payment_method_types: ["card"],
+        mode: "payment",
+        line_items: [
+            {
+                price_data: {
+                    currency: "usd",
+                    product_data: {
+                        name: "YPropel Pay-Per-Post Job Plan",
+                        description: "One-time featured job post with 30-day visibility",
+                    },
+                    unit_amount: 7500, // $75.00 in cents
+                },
+                quantity: 1,
+            },
+        ],
+        success_url: `https://www.ypropel.com/payment/success`,
+        cancel_url: `https://www.ypropel.com/payment/cancel`,
+    });
+    res.json({ url: session.url });
+}));
+//-------------allow companies to subscribe to premium package-
+app.post("/payment/create-subscription-checkout-session", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    const { accountType, isAdmin, userId } = {
+        accountType: req.user.accountType,
+        isAdmin: req.user.isAdmin,
+        userId: req.user.userId,
+    };
+    // ✅ Only employer accounts (and admins) can subscribe
+    if (!isAdmin && accountType !== "employer") {
+        return res
+            .status(403)
+            .json({ error: "Only employer accounts can subscribe to company plans." });
+    }
+    const userResult = await (0, db_1.query)("SELECT email, company_subscription_id, stripe_customer_id FROM users WHERE id = $1", [userId]);
+    const customerEmail = userResult.rows[0].email;
+    let stripeCustomerId = userResult.rows[0].stripe_customer_id;
+    if (!stripeCustomerId) {
+        const customer = await stripe.customers.create({ email: customerEmail });
+        stripeCustomerId = customer.id;
+        await (0, db_1.query)("UPDATE users SET stripe_customer_id = $1 WHERE id = $2", [stripeCustomerId, userId]);
+    }
+    const session = await stripe.checkout.sessions.create({
+        mode: "subscription",
+        payment_method_types: ["card"],
+        customer: stripeCustomerId,
+        line_items: [
+            {
+                price: process.env.STRIPE_SUBSCRIPTION_PRICE_ID,
+                quantity: 1,
+            },
+        ],
+        subscription_data: {
+            metadata: {
+                userId: userId.toString(),
+                subscriptionType: "company",
+            },
+        },
+        success_url: "https://www.ypropel.com/subscription-success",
+        cancel_url: "https://www.ypropel.com/postjob",
+    });
+    res.json({ url: session.url });
+}));
+app.post("/users/set-company-premium", authenticateToken, asyncHandler(async (req, res) => {
+    const userId = req.user?.userId;
+    const { accountType, isAdmin } = req.user || {};
+    if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    if (!isAdmin && accountType !== "employer") {
+        return res.status(403).json({ error: "Only employer accounts can be premium companies." });
+    }
+    const result = await (0, db_1.query)("UPDATE users SET is_company_premium = TRUE WHERE id = $1 RETURNING id, is_company_premium", [userId]);
+    if (result.rowCount === 0) {
+        return res.status(404).json({ error: "User not found" });
+    }
+    res.json({ success: true, user: result.rows[0] });
+}));
+//--------allow companies to cancel premium subscriptions
+app.post("/payment/cancel-subscription", authenticateToken, asyncHandler(async (req, res) => {
+    const userId = req.user?.userId;
+    const { accountType, isAdmin } = req.user || {};
+    if (!userId)
+        return res.status(401).json({ error: "Unauthorized" });
+    if (!isAdmin && accountType !== "employer") {
+        return res.status(403).json({ error: "Only employer accounts can cancel company subscriptions." });
+    }
+    // Find the Stripe subscription ID for this user’s company subscription
+    const userResult = await (0, db_1.query)("SELECT company_subscription_id FROM users WHERE id = $1", [userId]);
+    if (userResult.rows.length === 0 || !userResult.rows[0].company_subscription_id) {
+        return res.status(404).json({ error: "Company subscription not found" });
+    }
+    const subscriptionId = userResult.rows[0].company_subscription_id;
+    try {
+        // Cancel subscription immediately at Stripe
+        await stripe.subscriptions.del(subscriptionId);
+        // Update user in DB: clear company subscription info and unset is_company_premium
+        await (0, db_1.query)(`UPDATE users
+         SET company_subscription_id = NULL,
+             company_subscription_status = NULL,
+             is_company_premium = FALSE
+         WHERE id = $1`, [userId]);
+        res.json({ message: "Company subscription canceled successfully" });
+    }
+    catch (error) {
+        console.error("Error canceling company subscription:", error);
+        res.status(500).json({ error: "Failed to cancel company subscription" });
+    }
+}));
+//--------------end of companies profiles routes----------------
+//-------------------------------------------------
+//------Routes for students (Members) subscriptions (Premium)-------------------------
+app.post("/payment/create-student-subscription-checkout-session", authenticateToken, asyncHandler(async (req, res) => {
+    const userId = req.user.userId;
+    // Fetch user email from DB
+    const userResult = await (0, db_1.query)("SELECT email FROM users WHERE id = $1", [userId]);
+    if (userResult.rows.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+    }
+    const customerEmail = userResult.rows[0].email;
+    // Create Stripe Checkout session
+    const session = await stripe.checkout.sessions.create({
+        mode: "subscription",
+        payment_method_types: ["card"],
+        customer_email: customerEmail,
+        line_items: [
+            {
+                price: process.env.STRIPE_STUDENT_SUBSCRIPTION_PRICE_ID, // your Stripe Price ID for student subscription
+                quantity: 1,
+            },
+        ],
+        success_url: "https://www.ypropel.com/student-checkout-success?session_id={CHECKOUT_SESSION_ID}",
+        cancel_url: "https://www.ypropel.com/student-subscription-cancel",
+    });
+    res.json({ url: session.url });
+}));
+//------route to confirm  students subscription payment done on stripe so make user premium
+// Route to confirm payment and update user status
+// Test route to create checkout session
+app.post("/subscriptions/create-checkout-session", authenticateToken, asyncHandler(async (req, res) => {
+    if (!req.user)
+        return res.status(401).json({ error: "Unauthorized" });
+    // Fetch existing stripe_customer_id for user
+    const userResult = await (0, db_1.query)("SELECT stripe_customer_id FROM users WHERE id = $1", [req.user.userId]);
+    let stripeCustomerId = userResult.rows[0]?.stripe_customer_id;
+    // Create Stripe customer if not exists
+    if (!stripeCustomerId) {
+        const customer = await stripe.customers.create({
+            email: req.user.email,
+            metadata: {
+                userId: req.user.userId.toString(),
+            },
+        });
+        stripeCustomerId = customer.id;
+        // Save stripe_customer_id in users table
+        await (0, db_1.query)("UPDATE users SET stripe_customer_id = $1 WHERE id = $2", [stripeCustomerId, req.user.userId]);
+    }
+    // Stripe price ID from env
+    const priceId = process.env.STRIPE_MINI_COURSE_PRICE_ID;
+    if (!priceId) {
+        return res.status(500).json({ error: "Missing Stripe price ID configuration" });
+    }
+    // Create checkout session
+    const session = await stripe.checkout.sessions.create({
+        mode: "subscription",
+        payment_method_types: ["card"],
+        line_items: [{ price: priceId, quantity: 1 }],
+        customer: stripeCustomerId,
+        success_url: "https://www.ypropel.com/student-subscribe/confirmation?session_id={CHECKOUT_SESSION_ID}",
+        cancel_url: "https://www.ypropel.com/student-subscribe",
+        metadata: {
+            userId: req.user.userId.toString(),
+            userEmail: req.user.email,
+        },
+    });
+    res.json({ url: session.url });
+}));
+//------verify subscription for students---
+app.get("/subscriptions/verify-session", authenticateToken, asyncHandler(async (req, res) => {
+    const sessionId = req.query.session_id;
+    if (!sessionId)
+        return res.status(400).json({ error: "Missing session_id" });
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    if (session.payment_status === "paid" && session.status === "complete") {
+        // Optionally: Update user is_premium flag in DB here or via webhook
+        return res.json({ status: "complete" });
+    }
+    else {
+        return res.json({ status: "incomplete" });
+    }
+}));
+// Assuming you use Express, your auth middleware sets req.user with userId
+app.post("/users/set-premium", authenticateToken, // checks JWT, populates req.user
+asyncHandler(async (req, res) => {
+    const userId = req.user?.userId;
+    if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    // Update user in your DB, assuming you use some 'query' helper function:
+    const result = await (0, db_1.query)("UPDATE users SET is_premium = TRUE WHERE id = $1 RETURNING id, is_premium", [userId]);
+    if (result.rowCount === 0) {
+        return res.status(404).json({ error: "User not found" });
+    }
+    res.json({ success: true, user: result.rows[0] });
+}));
+// Cancel Stripe subscription for students 
+app.post("/stripe/cancel-subscription", authenticateToken, asyncHandler(async (req, res) => {
+    const { subscriptionId } = req.body;
+    if (!subscriptionId) {
+        return res.status(400).json({ error: "Subscription ID is required" });
+    }
+    try {
+        // Cancel at period end
+        const canceledSubscription = await stripe.subscriptions.update(subscriptionId, { cancel_at_period_end: true });
+        res.json({
+            message: "Subscription cancellation scheduled",
+            subscription: canceledSubscription,
+        });
+    }
+    catch (error) {
+        console.error("Stripe cancellation error:", error);
+        res.status(500).json({ error: "Failed to cancel subscription" });
+    }
+}));
+//----------End of students subscription to premium routes-----
+//--------------------------------------------------------
+//_____Webhook for stripe to capture subscriptions and cancelations
+const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+app.post("/webhooks/stripe", express_1.default.raw({ type: "application/json" }), async (req, res) => {
+    const sig = req.headers["stripe-signature"];
+    if (!sig) {
+        console.error("Missing Stripe signature");
+        res.status(400).send("Missing Stripe signature");
+        return;
+    }
+    let event;
+    try {
+        event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
+    }
+    catch (err) {
+        console.error("Webhook signature verification failed:", err.message);
+        res.status(400).send(`Webhook Error: ${err.message}`);
+        return;
+    }
+    try {
+        switch (event.type) {
+            case "customer.subscription.created":
+            case "customer.subscription.updated":
+            case "customer.subscription.deleted":
+                const subscription = event.data.object;
+                const customerId = subscription.customer;
+                // Lookup user by Stripe customer ID
+                const userResult = await (0, db_1.query)("SELECT id FROM users WHERE stripe_customer_id = $1", [customerId]);
+                if (userResult.rows.length === 0) {
+                    console.warn(`User not found for customer ID: ${customerId}`);
+                    break;
+                }
+                const userId = userResult.rows[0].id;
+                const isActive = subscription.status === "active" || subscription.status === "trialing";
+                // Determine subscription type from metadata
+                const subscriptionType = subscription.metadata?.subscriptionType || "student";
+                if (subscriptionType === "company") {
+                    // Update company subscription fields
+                    await (0, db_1.query)(`UPDATE users
+                  SET company_subscription_id = $1,
+                      company_subscription_status = $2,
+                      is_company_premium = $3
+                  WHERE id = $4`, [subscription.id, subscription.status, isActive, userId]);
+                    console.log(`Updated company subscription for user ${userId}: subscription_id=${subscription.id}, status=${subscription.status}, is_company_premium=${isActive}`);
+                }
+                else {
+                    // Default: update student subscription fields
+                    await (0, db_1.query)(`UPDATE users
+                      SET subscription_id = $1,
+                          subscription_status = $2,
+                          is_premium = $3
+                      WHERE id = $4`, [subscription.id, subscription.status, isActive, userId]);
+                    console.log(`Updated student subscription for user ${userId}: subscription_id=${subscription.id}, status=${subscription.status}, is_premium=${isActive}`);
+                }
+                break;
+            default:
+                console.log(`Unhandled event type: ${event.type}`);
+        }
+    }
+    catch (err) {
+        console.error("Error processing webhook event:", err);
+        res.status(500).send("Internal Server Error");
+        return;
+    }
+    res.status(200).send("Received");
+});
+//----- Pathfinder
+// =========================
+// YPropel AI tool Pathfinder Routes
+// =========================
+// POST /api/pathfinder - create a new assessment + AI recommendation
+// =========================
+// YPropelAI Pathfinder Route (POST)
+// =========================
+// =========================
+// YPropelAI Pathfinder Route (POST)
+// =========================
+app.post("/api/pathfinder", asyncHandler(async (req, res) => {
+    // 🔹 Optional auth: try to decode token if provided, but don't block if missing
+    const authHeader = req.headers["authorization"];
+    let userId = null;
+    if (authHeader && typeof authHeader === "string") {
+        const token = authHeader.split(" ")[1];
+        if (token) {
+            try {
+                const decoded = jsonwebtoken_1.default.verify(token, JWT_SECRET);
+                userId = decoded.userId;
+            }
+            catch (err) {
+                console.warn("Pathfinder: invalid token, continuing without userId");
+            }
+        }
+    }
+    const input = req.body;
+    if (!input || typeof input !== "object") {
+        return res.status(400).json({ error: "Invalid input" });
+    }
+    let assessmentId = null;
+    let createdAt = null;
+    // 1) If we have a valid userId, save raw input first
+    if (userId) {
+        const insertResult = await (0, db_1.query)(`
+        INSERT INTO pathfinder_assessments (user_id, input, model_version)
+        VALUES ($1, $2, $3)
+        RETURNING id, created_at
+        `, [userId, input, "pending"]);
+        assessmentId = insertResult.rows[0].id;
+        createdAt = insertResult.rows[0].created_at;
+    }
+    // 2) Call OpenAI for recommendation (Chat Completions API)
+    const systemPrompt = `
+You are YPropelAI. You help students discover majors and career directions based on:
+- their location preferences
+- what they love doing
+- their school strengths and weaknesses
+- their personal skills and energy style
+- their life goals and constraints (budget, staying near family, etc.)
+
+You must:
+- Suggest 3–5 possible majors or fields.
+- Explain why each fits this specific student.
+- Provide a simple 6–12 month action plan.
+- Encourage them to discuss with parents, counselors, mentors.
+- Avoid any medical/mental health diagnoses.
+- Avoid stereotypes and bias.
+
+Respond ONLY in JSON, no markdown or extra text outside JSON.
+`;
+    const userPrompt = `
+Student input JSON:
+${JSON.stringify(input, null, 2)}
+
+Return JSON with this shape:
+
+{
+  "topMajors": [
+    {
+      "field": "string",
+      "confidence": "low" | "medium" | "high",
+      "whyFit": "string",
+      "exampleCareers": [
+        { "title": "string", "description": "string" }
+      ],
+      "studyPlan": {
+        "highSchool"?: ["..."],
+        "university"?: ["..."]
+      },
+      "onlineCourseTopics": ["topic1", "topic2"],
+      "actionChecklist6to12Months": ["step1", "step2"]
+    }
+  ],
+  "globalNotes": "string",
+  "safetyDisclaimer": "string"
+}
+`;
+    const completion = await openai.chat.completions.create({
+        model: "gpt-4.1-mini",
+        messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+        ],
+        response_format: { type: "json_object" },
+    });
+    const rawJSON = completion.choices[0].message.content;
+    if (!rawJSON) {
+        throw new Error("OpenAI returned empty content");
+    }
+    let recommendation;
+    try {
+        recommendation = JSON.parse(rawJSON);
+    }
+    catch (err) {
+        console.error("AI JSON parse error in /api/pathfinder:", rawJSON);
+        throw err;
+    }
+    // 3) If we have a userId and DB record, update it with the recommendation
+    if (userId && assessmentId) {
+        await (0, db_1.query)(`
+        UPDATE pathfinder_assessments
+        SET recommendation = $1, model_version = $2, updated_at = NOW()
+        WHERE id = $3
+        `, [recommendation, "gpt-4.1-mini", assessmentId]);
+    }
+    // 4) Return combined result (even if not stored in DB)
+    return res.json({
+        id: assessmentId,
+        input,
+        recommendation,
+        createdAt,
+        stored: Boolean(userId && assessmentId),
+    });
+}));
+// -- GET /api/pathfinder/latest - latest result for this logged-in user
+app.get("/api/pathfinder/latest", authenticateToken, asyncHandler(async (req, res) => {
+    const userId = req.user?.userId;
+    if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    const result = await (0, db_1.query)(`
+      SELECT *
+      FROM pathfinder_assessments
+      WHERE user_id = $1
+      ORDER BY created_at DESC
+      LIMIT 1
+      `, [userId]);
+    if (result.rows.length === 0) {
+        return res.status(404).json({ error: "No pathfinder results found" });
+    }
+    return res.json(result.rows[0]);
+}));
+// (Optional) GET /api/pathfinder/:id - fetch specific record for this user
+app.get("/api/pathfinder/:id", authenticateToken, asyncHandler(async (req, res) => {
+    const userId = req.user?.userId;
+    if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+    }
+    const id = Number(req.params.id);
+    if (Number.isNaN(id)) {
+        return res.status(400).json({ error: "Invalid id" });
+    }
+    const result = await (0, db_1.query)(`
+      SELECT *
+      FROM pathfinder_assessments
+      WHERE id = $1 AND user_id = $2
+      `, [id, userId]);
+    if (result.rows.length === 0) {
+        return res.status(404).json({ error: "Not found" });
+    }
+    return res.json(result.rows[0]);
+}));
+//---------------------------------------------------------------
 //---DB check block
 (async () => {
     try {
@@ -2404,18 +4400,7 @@ app.get('/articles/:id/likes', authenticateToken, asyncHandler(async (req, res) 
         console.error("Error checking DB:", err);
     }
 })();
-//--------------error-handling middleware block---------------
-const errorHandler = (err, req, res, next) => {
-    if (err instanceof AuthError) {
-        res.status(err.statusCode).json({ error: err.message });
-        return; // return void here
-    }
-    console.error("Unhandled error:", err);
-    res.status(500).json({ error: "Internal Server Error" });
-    return; // return void here
-};
-app.use(errorHandler);
-//-----------------------------------
+//-------------
 app.listen(port, () => {
     console.log(`Server running on http://localhost:${port}`);
     console.log("✅ All routes registered. Ready to receive requests.");

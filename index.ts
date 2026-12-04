@@ -2510,12 +2510,13 @@ app.get(
     }
 
     const result = await query(
-  `SELECT id, name, email, title, university, major, experience_level, skills, company,
-   courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
-   is_premium
-   FROM users WHERE id = $1`,
-  [userId]
-);
+      `SELECT id, name, email, title, university, graduation_year, major, major_id, major_other,
+       experience_level, skills, company, courses_completed, country, state, city,
+       birthdate, volunteering_work, projects_completed, photo_url,
+       is_premium, open_to_opportunities, pipeline_opt_in, target_roles, target_role_other
+       FROM users WHERE id = $1`,
+      [userId]
+    );
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "User not found" });
@@ -2524,7 +2525,6 @@ app.get(
     res.json(result.rows[0]);
   })
 );
-
 
 
 

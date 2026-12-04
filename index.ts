@@ -5104,64 +5104,60 @@ app.post(
 //-------------------Companies Profiles and adding jobs---------------------------
 //---------------------------------------------------------------------------------
 
-// Type used for multiple uploaded company images
+//-------------------Companies Profiles and adding jobs---------------------------
+//---------------------------------------------------------------------------------
+
 type CompanyUploadedFiles = {
   logo?: Express.Multer.File[];
   banner?: Express.Multer.File[];
 };
 
-// --- Create Company Profile
-// Must be completed before posting a job
+function parseOpenPipelineRoles(input: unknown): string[] {
+  if (!input) return [];
+  try {
+    const raw = typeof input === "string" ? JSON.parse(input) : input;
+    if (Array.isArray(raw)) {
+      return raw
+        .map((r) => String(r).trim())
+        .filter(Boolean)
+        .slice(0, 5);
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return [];
+}
+
+// --- Create Company Profile (requires login & employer or admin account)
 app.post(
   "/companies",
   authenticateToken,
-
-  // Accept an optional logo and an optional banner image
   uploadCompanyLogo.fields([
-    {
-      name: "logo",
-      maxCount: 1,
-    },
-    {
-      name: "banner",
-      maxCount: 1,
-    },
+    { name: "logo", maxCount: 1 },
+    { name: "banner", maxCount: 1 },
   ]),
-
   asyncHandler(async (req: Request, res: Response) => {
-    const {
-      name,
-      description,
-      location,
-      industry,
-      email,
-    } = req.body;
+    const { name, description, location, industry, email, open_pipeline_roles } =
+      req.body;
 
     const userId = req.user?.userId;
     const isAdmin = req.user?.isAdmin;
     const accountType = req.user?.accountType;
 
     if (!userId) {
-      return res.status(401).json({
-        error: "Unauthorized",
-      });
+      return res.status(401).json({ error: "Unauthorized" });
     }
 
-    // Email and images are optional.
     if (!name || !description || !location || !industry) {
-      return res.status(400).json({
-        error: "Missing required fields",
-      });
+      return res.status(400).json({ error: "Missing required fields" });
     }
 
-    // Only employer accounts and admins can create company profiles
     if (!isAdmin && accountType !== "employer") {
       return res.status(403).json({
         error: "Only employer accounts can create company profiles.",
       });
     }
 
-    // Check whether the user already has a company
     const existingCompany = await query(
       "SELECT id FROM companies WHERE user_id = $1",
       [userId]
@@ -5174,19 +5170,11 @@ app.post(
     }
 
     const uploadedFiles = req.files as CompanyUploadedFiles | undefined;
-
-    // CloudinaryStorage normally provides the uploaded URL through file.path
-    const logoUrl =
-      uploadedFiles?.logo?.[0]?.path || null;
-
-    const bannerUrl =
-      uploadedFiles?.banner?.[0]?.path || null;
-
-    // Store null rather than an empty string when email is omitted
+    const logoUrl = uploadedFiles?.logo?.[0]?.path || null;
+    const bannerUrl = uploadedFiles?.banner?.[0]?.path || null;
     const emailValue =
-      typeof email === "string" && email.trim() !== ""
-        ? email.trim()
-        : null;
+      typeof email === "string" && email.trim() !== "" ? email.trim() : null;
+    const pipelineRoles = parseOpenPipelineRoles(open_pipeline_roles);
 
     try {
       const result = await query(
@@ -5199,21 +5187,11 @@ app.post(
           email,
           logo_url,
           banner_url,
+          open_pipeline_roles,
           created_at,
           updated_at
         )
-        VALUES (
-          $1,
-          $2,
-          $3,
-          $4,
-          $5,
-          $6,
-          $7,
-          $8,
-          NOW(),
-          NOW()
-        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())
         RETURNING
           id,
           user_id,
@@ -5224,6 +5202,7 @@ app.post(
           email,
           logo_url,
           banner_url,
+          open_pipeline_roles,
           created_at,
           updated_at`,
         [
@@ -5235,18 +5214,32 @@ app.post(
           emailValue,
           logoUrl,
           bannerUrl,
+          pipelineRoles,
         ]
       );
 
-      const company = result.rows[0];
-
-      return res.status(201).json(company);
+      return res.status(201).json(result.rows[0]);
     } catch (error) {
       console.error("Error creating company profile:", error);
+      return res.status(500).json({ error: "Internal Server Error" });
+    }
+  })
+);
 
-      return res.status(500).json({
-        error: "Internal Server Error",
-      });
+// --- Get all companies profiles (public)
+app.get(
+  "/companies",
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const result = await query(
+        `SELECT id, user_id, name, industry, location, description, logo_url, banner_url, open_pipeline_roles, created_at
+         FROM companies
+         ORDER BY created_at DESC`
+      );
+      res.status(200).json(result.rows);
+    } catch (error) {
+      console.error("Error fetching companies:", error);
+      res.status(500).json({ error: "Internal server error" });
     }
   })
 );
@@ -5255,17 +5248,10 @@ app.post(
 app.get(
   "/companies/:companyId",
   asyncHandler(async (req: Request, res: Response) => {
-    const { companyId } = req.params;
+    const parsedCompanyId = Number(req.params.companyId);
 
-    const parsedCompanyId = Number(companyId);
-
-    if (
-      !Number.isInteger(parsedCompanyId) ||
-      parsedCompanyId <= 0
-    ) {
-      return res.status(400).json({
-        error: "Invalid Company ID",
-      });
+    if (!Number.isInteger(parsedCompanyId) || parsedCompanyId <= 0) {
+      return res.status(400).json({ error: "Invalid Company ID" });
     }
 
     try {
@@ -5280,6 +5266,7 @@ app.get(
           email,
           logo_url,
           banner_url,
+          open_pipeline_roles,
           created_at,
           updated_at
         FROM companies
@@ -5288,36 +5275,25 @@ app.get(
       );
 
       if (result.rows.length === 0) {
-        return res.status(404).json({
-          error: "Company not found",
-        });
+        return res.status(404).json({ error: "Company not found" });
       }
 
-      const company = result.rows[0];
-
-      return res.status(200).json(company);
+      return res.status(200).json(result.rows[0]);
     } catch (error) {
       console.error("Error fetching company details:", error);
-
-      return res.status(500).json({
-        error: "Internal Server Error",
-      });
+      return res.status(500).json({ error: "Internal Server Error" });
     }
   })
 );
 
-
-// --- Delete Company Route
 // --- Delete Company Route
 app.delete(
   "/companies/delete",
-  authenticateToken,   // ✅ must be logged in
+  authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
-    const { companyId } = req.body; // Only need companyId now
+    const { companyId } = req.body;
     const userId = req.user?.userId;
     const isAdmin = req.user?.isAdmin;
-
-    console.log("Delete company request:", { rawCompanyId: companyId, userId, isAdmin });
 
     if (!companyId) {
       return res.status(400).json({ error: "Company ID is required" });
@@ -5327,14 +5303,12 @@ app.delete(
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    // Ensure numeric ID
     const parsedCompanyId = parseInt(companyId, 10);
     if (isNaN(parsedCompanyId)) {
       return res.status(400).json({ error: "Invalid Company ID format" });
     }
 
     try {
-      // Get the company and its owner
       const companyResult = await query(
         "SELECT id, user_id FROM companies WHERE id = $1",
         [parsedCompanyId]
@@ -5345,18 +5319,13 @@ app.delete(
       }
 
       const company = companyResult.rows[0];
-      console.log("Company row for delete:", company);
-
-      // ✅ Only the owner OR an admin can delete the company
       if (!isAdmin && company.user_id !== userId) {
         return res
           .status(403)
           .json({ error: "You do not have permission to delete this company." });
       }
 
-      // Proceed to delete the company from the database
       await query("DELETE FROM companies WHERE id = $1", [parsedCompanyId]);
-
       res.status(200).json({ success: true, message: "Company successfully deleted." });
     } catch (error) {
       console.error("Error deleting company:", error);
@@ -5365,8 +5334,7 @@ app.delete(
   })
 );
 
-
-// Get all jobs posted by the company and display it on the page for user (owner)
+// Get all jobs posted by the company for the owner/admin
 app.get(
   "/companies/:companyId/jobs",
   authenticateToken,
@@ -5375,12 +5343,7 @@ app.get(
       return res.status(401).json({ error: "User not authenticated" });
     }
 
-    const { companyId } = req.params;
-    if (!companyId) {
-      return res.status(400).json({ error: "Company ID is required" });
-    }
-
-    const parsedCompanyId = parseInt(companyId, 10);
+    const parsedCompanyId = parseInt(req.params.companyId, 10);
     if (isNaN(parsedCompanyId)) {
       return res.status(400).json({ error: "Invalid Company ID format" });
     }
@@ -5388,7 +5351,6 @@ app.get(
     const userId = req.user.userId;
     const isAdmin = req.user.isAdmin;
 
-    // ✅ Ensure this company belongs to the logged-in user (unless admin)
     const companyOwnerRes = await query(
       "SELECT user_id FROM companies WHERE id = $1",
       [parsedCompanyId]
@@ -5400,16 +5362,16 @@ app.get(
 
     const ownerId = companyOwnerRes.rows[0].user_id;
     if (!isAdmin && ownerId !== userId) {
-      return res.status(403).json({ error: "You are not allowed to view these jobs." });
+      return res
+        .status(403)
+        .json({ error: "You are not allowed to view these jobs." });
     }
 
-    // ✅ Deactivate expired jobs before returning list
     await query(`
       UPDATE jobs
       SET is_active = false
       WHERE expires_at IS NOT NULL AND expires_at < NOW() AND is_active = true
     `);
-    console.log("Deactivating expired jobs before returning company jobs...");
 
     const result = await query(
       "SELECT * FROM jobs WHERE company_id = $1 ORDER BY posted_at DESC",
@@ -5420,6 +5382,7 @@ app.get(
   })
 );
 
+// Post a job for the logged-in employer's company
 app.post(
   "/companies/post-job",
   authenticateToken,
@@ -5428,13 +5391,8 @@ app.post(
       return res.status(401).json({ error: "User not authenticated" });
     }
 
-    const { accountType, isAdmin, userId } = {
-      accountType: req.user.accountType,
-      isAdmin: req.user.isAdmin,
-      userId: req.user.userId,
-    };
+    const { accountType, isAdmin, userId } = req.user;
 
-    // ✅ Only employer accounts (and admins) can post jobs
     if (!isAdmin && accountType !== "employer") {
       return res
         .status(403)
@@ -5456,9 +5414,18 @@ app.post(
       planType,
     } = req.body;
 
-    const posted_by = userId;
-
-    if (!title || !description || !category || !jobType || !applyUrl || !location || !country || !state || !city || !planType) {
+    if (
+      !title ||
+      !description ||
+      !category ||
+      !jobType ||
+      !applyUrl ||
+      !location ||
+      !country ||
+      !state ||
+      !city ||
+      !planType
+    ) {
       return res.status(400).json({ error: "All required fields must be filled." });
     }
 
@@ -5469,24 +5436,28 @@ app.post(
 
     const ALLOWED_LOCATIONS = ["Remote", "Onsite", "Hybrid"];
     if (!ALLOWED_LOCATIONS.includes(location)) {
-      return res.status(400).json({ error: "Invalid location value. Allowed: Remote, Onsite, Hybrid" });
+      return res.status(400).json({
+        error: "Invalid location value. Allowed: Remote, Onsite, Hybrid",
+      });
     }
 
-    // Get company info
-    const companyResult = await query("SELECT id, name FROM companies WHERE user_id = $1", [posted_by]);
+    const companyResult = await query(
+      "SELECT id, name FROM companies WHERE user_id = $1",
+      [userId]
+    );
     if (companyResult.rows.length === 0) {
-      return res.status(400).json({ error: "User is not associated with a company." });
+      return res
+        .status(400)
+        .json({ error: "User is not associated with a company." });
     }
     const { id: company_id, name: companyName } = companyResult.rows[0];
 
-    // Fetch company premium status from users table
     const userResult = await query(
       "SELECT is_company_premium FROM users WHERE id = $1",
-      [posted_by]
+      [userId]
     );
     const isCompanyPremium = userResult.rows[0]?.is_company_premium ?? false;
 
-    // Restrict free plan to only one active job if NOT premium
     if (planType === "free" && !isCompanyPremium) {
       const existingJob = await query(
         "SELECT id FROM jobs WHERE company_id = $1 AND is_active = true AND plan_type = 'free'",
@@ -5500,16 +5471,15 @@ app.post(
       }
     }
 
-    // Set expiration based on plan type
     let expiresAt: Date | null = null;
     const now = new Date();
 
     if (planType === "free") {
-      expiresAt = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000); // 2 days
+      expiresAt = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
     } else if (planType === "pay_per_post") {
-      expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000); // 30 days
+      expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
     } else if (planType === "subscription") {
-      expiresAt = null; // No expiration for subscription jobs
+      expiresAt = null;
     }
 
     try {
@@ -5549,7 +5519,7 @@ app.post(
   })
 );
 
-
+// Delete a company job (owner only)
 app.delete(
   "/companies/jobs/:jobId",
   authenticateToken,
@@ -5558,236 +5528,32 @@ app.delete(
       return res.status(401).json({ error: "User not authenticated" });
     }
 
-    const { jobId } = req.params;  // Get jobId from the request parameters
-
-    console.log("Deleting job with ID:", jobId);  // Log jobId for debugging
-
-    // Ensure the job belongs to the logged-in user's company
-    const companyResult = await query(
-      "SELECT company_id FROM jobs WHERE id = $1",
-      [jobId]
-    );
+    const { jobId } = req.params;
+    const companyResult = await query("SELECT company_id FROM jobs WHERE id = $1", [
+      jobId,
+    ]);
 
     if (companyResult.rows.length === 0) {
       return res.status(404).json({ error: "Job not found" });
     }
 
     const companyId = companyResult.rows[0].company_id;
-
-    console.log("Company ID associated with the job:", companyId); // Log the companyId for debugging
-
-    // Ensure the user is authorized to delete the job
     const userCompanyResult = await query(
       "SELECT id AS company_id FROM companies WHERE user_id = $1",
       [req.user.userId]
     );
 
-    if (userCompanyResult.rows.length === 0 || userCompanyResult.rows[0].company_id !== companyId) {
-      return res.status(403).json({ error: "User is not authorized to delete this job" });
+    if (
+      userCompanyResult.rows.length === 0 ||
+      userCompanyResult.rows[0].company_id !== companyId
+    ) {
+      return res
+        .status(403)
+        .json({ error: "User is not authorized to delete this job" });
     }
 
-    // Delete the job
-    await query(
-      "DELETE FROM jobs WHERE id = $1",
-      [jobId]
-    );
-
+    await query("DELETE FROM jobs WHERE id = $1", [jobId]);
     res.status(200).json({ message: "Job deleted successfully" });
-  })
-);
-
-//------Route to display all companies profiles to users (public)
-
-app.get(
-  "/companies",
-  asyncHandler(async (req: Request, res: Response) => {
-    try {
-      const result = await query(
-        `SELECT id, name, industry, location, description, logo_url FROM companies ORDER BY created_at DESC`
-      );
-      res.status(200).json(result.rows);
-    } catch (error) {
-      console.error("Error fetching companies:", error);
-      res.status(500).json({ error: "Internal server error" });
-    }
-  })
-);
-//-------Payment for jobs ---------
-//----------allow company users pay per job post
-app.post(
-  "/payment/create-checkout-session",
-  authenticateToken,
-  asyncHandler(async (req: Request, res: Response) => {
-    if (!req.user) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-
-    const { accountType, isAdmin } = req.user;
-
-    // ✅ Only employer accounts (and admins) can buy job posting plans
-    if (!isAdmin && accountType !== "employer") {
-      return res
-        .status(403)
-        .json({ error: "Only employer accounts can purchase job plans." });
-    }
-
-    const session = await stripe.checkout.sessions.create({
-      payment_method_types: ["card"],
-      mode: "payment",
-      line_items: [
-        {
-          price_data: {
-            currency: "usd",
-            product_data: {
-              name: "YPropel Pay-Per-Post Job Plan",
-              description: "One-time featured job post with 30-day visibility",
-            },
-            unit_amount: 7500, // $75.00 in cents
-          },
-          quantity: 1,
-        },
-      ],
-      success_url: `https://www.ypropel.com/payment/success`,
-      cancel_url: `https://www.ypropel.com/payment/cancel`,
-    });
-
-    res.json({ url: session.url });
-  })
-);
-
-//-------------allow companies to subscribe to premium package-
-app.post(
-  "/payment/create-subscription-checkout-session",
-  authenticateToken,
-  asyncHandler(async (req: Request, res: Response) => {
-    if (!req.user) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-
-    const { accountType, isAdmin, userId } = {
-      accountType: req.user.accountType,
-      isAdmin: req.user.isAdmin,
-      userId: req.user.userId,
-    };
-
-    // ✅ Only employer accounts (and admins) can subscribe
-    if (!isAdmin && accountType !== "employer") {
-      return res
-        .status(403)
-        .json({ error: "Only employer accounts can subscribe to company plans." });
-    }
-
-    const userResult = await query(
-      "SELECT email, company_subscription_id, stripe_customer_id FROM users WHERE id = $1",
-      [userId]
-    );
-
-    const customerEmail = userResult.rows[0].email;
-    let stripeCustomerId = userResult.rows[0].stripe_customer_id;
-
-    if (!stripeCustomerId) {
-      const customer = await stripe.customers.create({ email: customerEmail });
-      stripeCustomerId = customer.id;
-      await query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2", [stripeCustomerId, userId]);
-    }
-
-    const session = await stripe.checkout.sessions.create({
-      mode: "subscription",
-      payment_method_types: ["card"],
-      customer: stripeCustomerId,
-      line_items: [
-        {
-          price: process.env.STRIPE_SUBSCRIPTION_PRICE_ID!,
-          quantity: 1,
-        },
-      ],
-      subscription_data: {
-        metadata: {
-          userId: userId.toString(),
-          subscriptionType: "company",
-        },
-      },
-      success_url: "https://www.ypropel.com/subscription-success",
-      cancel_url: "https://www.ypropel.com/postjob",
-    });
-
-    res.json({ url: session.url });
-  })
-);
-
-
-app.post(
-  "/users/set-company-premium",
-  authenticateToken,
-  asyncHandler(async (req, res) => {
-    const userId = req.user?.userId;
-    const { accountType, isAdmin } = req.user || {};
-
-    if (!userId) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-
-    if (!isAdmin && accountType !== "employer") {
-      return res.status(403).json({ error: "Only employer accounts can be premium companies." });
-    }
-    const result = await query(
-      "UPDATE users SET is_company_premium = TRUE WHERE id = $1 RETURNING id, is_company_premium",
-      [userId]
-    );
-
-    if (result.rowCount === 0) {
-      return res.status(404).json({ error: "User not found" });
-    }
-
-    res.json({ success: true, user: result.rows[0] });
-  })
-);
-
-//--------allow companies to cancel premium subscriptions
-app.post(
-  "/payment/cancel-subscription",
-  authenticateToken,
-  asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user?.userId;
-    const { accountType, isAdmin } = req.user || {};
-
-    if (!userId) return res.status(401).json({ error: "Unauthorized" });
-
-    if (!isAdmin && accountType !== "employer") {
-      return res.status(403).json({ error: "Only employer accounts can cancel company subscriptions." });
-    }
-
-    // Find the Stripe subscription ID for this user’s company subscription
-    const userResult = await query(
-      "SELECT company_subscription_id FROM users WHERE id = $1",
-      [userId]
-    );
-
-    if (userResult.rows.length === 0 || !userResult.rows[0].company_subscription_id) {
-      return res.status(404).json({ error: "Company subscription not found" });
-    }
-
-    const subscriptionId = userResult.rows[0].company_subscription_id;
-
-    try {
-      // Cancel subscription immediately at Stripe
-      await stripe.subscriptions.del(subscriptionId);
-
-      // Update user in DB: clear company subscription info and unset is_company_premium
-      await query(
-        `UPDATE users
-         SET company_subscription_id = NULL,
-             company_subscription_status = NULL,
-             is_company_premium = FALSE
-         WHERE id = $1`,
-        [userId]
-      );
-
-      res.json({ message: "Company subscription canceled successfully" });
-    } catch (error) {
-      console.error("Error canceling company subscription:", error);
-      res.status(500).json({ error: "Failed to cancel company subscription" });
-    }
   })
 );
 //--------------end of companies profiles routes----------------

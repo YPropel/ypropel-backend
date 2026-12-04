@@ -1121,13 +1121,15 @@ app.get(
 );
 
 // -------- Protected route to get all users ---------
+// -------- Protected route to get all users ---------
 app.get(
   "/users",
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
     const result = await query(
       `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
-        courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url
+        courses_completed, country, state, city, birthdate, volunteering_work, projects_completed, photo_url,
+        target_roles, target_role_other
       FROM users`
     );
     res.json(result.rows);

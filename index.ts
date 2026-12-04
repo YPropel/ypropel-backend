@@ -1101,20 +1101,16 @@ app.get(
   "/users/me",
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
-   
-    
     const userId = req.user?.userId;
-    //console.log("Decoded user ID in middleware:", userId);
-if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
-
-   const result = await query(
-  `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
-       courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
-       is_premium, is_company_premium, subscription_id
-   FROM users    WHERE id = $1`,
-  [userId]
-);
+    const result = await query(
+      `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
+           courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
+           is_premium, is_company_premium, subscription_id, target_roles, target_role_other
+       FROM users WHERE id = $1`,
+      [userId]
+    );
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "User not found" });
@@ -1501,11 +1497,12 @@ app.get(
     res.json(result.rows);
   })
 );
+// ----- route to put and update user profile
 
 app.put("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
   const userId = Number(req.params.id);
 
-  // List all possible fields, adding major_id and major_other
+  // List all possible fields, adding major_id, major_other, and pipeline/target role fields
   const allowedFields = [
     "name",
     "email",
@@ -1526,6 +1523,10 @@ app.put("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
     "volunteering_work",
     "projects_completed",
     "photo_url",
+    "open_to_opportunities",
+    "pipeline_opt_in",
+    "target_roles",
+    "target_role_other",
   ];
 
   // Validate major_id if provided
@@ -1569,7 +1570,6 @@ app.put("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
 
   res.json(result.rows[0]);
 }));
-
 //-----Routes to get experience level for drop down in edit profile
 
 // GET all standard experience levels

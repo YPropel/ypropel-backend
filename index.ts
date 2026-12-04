@@ -945,7 +945,6 @@ app.post(
 const defaultProfilePhotos = [
   "https://res.cloudinary.com/denggbgma/image/upload/v<version>/ypropel-users/default-profile1.png",
 ];
-
 async function signupHandler(req: Request, res: Response) {
   const {
     name,
@@ -964,7 +963,7 @@ async function signupHandler(req: Request, res: Response) {
     volunteering_work,
     projects_completed,
     photo_url,
-    accountType = "member", // 👈 NEW: "member" | "employer"
+    accountType = "member", // "member" | "employer"
   } = req.body;
 
   if (!name || !email || !password) {
@@ -975,11 +974,12 @@ async function signupHandler(req: Request, res: Response) {
     return res.status(400).json({ error: "Invalid accountType" });
   }
 
-  let photoUrlToUse = photo_url;
-  if (!photoUrlToUse || photoUrlToUse.trim() === "") {
-    photoUrlToUse =
-      defaultProfilePhotos[Math.floor(Math.random() * defaultProfilePhotos.length)];
-  }
+  const photoUrlToUse =
+    photo_url && photo_url.trim() !== ""
+      ? photo_url.trim()
+      : accountType === "member"
+      ? defaultProfilePhotos[Math.floor(Math.random() * defaultProfilePhotos.length)]
+      : null;
 
   const parsedGraduationYear =
     graduation_year !== undefined && graduation_year !== null && graduation_year !== ""
@@ -987,25 +987,26 @@ async function signupHandler(req: Request, res: Response) {
       : null;
 
   try {
-    const existingUser = await query("SELECT * FROM users WHERE email = $1", [email]);
+    const existingUser = await query("SELECT id FROM users WHERE email = $1", [email.trim()]);
     if (existingUser.rows.length > 0) {
       return res.status(400).json({ error: "Email already registered" });
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    const isEmailVerified = accountType === "employer" ? false : true;
 
     const result = await query(
       `INSERT INTO users 
         (name, email, password_hash, title, university, graduation_year, major, experience_level, skills, company,
          courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
-         account_type, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17, NOW(), NOW())
+         account_type, is_email_verified, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18, NOW(), NOW())
        RETURNING id, name, email, title, university, graduation_year, major, experience_level, skills, company,
                  courses_completed, country, birthdate, volunteering_work, projects_completed,
-                 photo_url, account_type, is_admin`,
+                 photo_url, account_type, is_email_verified, is_admin`,
       [
-        name,
-        email,
+        name.trim(),
+        email.trim(),
         hashedPassword,
         title || null,
         university || null,
@@ -1020,18 +1021,55 @@ async function signupHandler(req: Request, res: Response) {
         volunteering_work || null,
         projects_completed || null,
         photoUrlToUse,
-        accountType, // 👈 NEW
+        accountType,
+        isEmailVerified,
       ]
     );
 
     const user = result.rows[0];
 
+    if (accountType === "employer") {
+      const verifyToken = jwt.sign(
+        { userId: user.id, email: user.email, purpose: "verify_email" },
+        JWT_SECRET,
+        { expiresIn: "24h" }
+      );
+
+      const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
+        verifyToken
+      )}&redirect=${encodeURIComponent("/CreateCompany")}`;
+
+      await sendEmail(
+        user.email,
+        "Confirm your YPropel Employer Account",
+        `
+        <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
+          <h2 style="color:#1e3a8a;">Welcome to YPropel for Employers</h2>
+          <p>Hi ${user.name},</p>
+          <p>Please confirm your work email address to activate your employer account and complete your company profile:</p>
+          <p style="margin:24px 0;">
+            <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
+              Confirm Email &amp; Create Company Profile
+            </a>
+          </p>
+          <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
+        </div>
+        `
+      );
+
+      return res.status(201).json({
+        requiresEmailVerification: true,
+        email: user.email,
+        message: "Verification email sent. Please check your inbox to activate your account.",
+      });
+    }
+
     const token = jwt.sign(
       {
         userId: user.id,
         email: user.email,
-        is_admin: user.is_admin,          // will be false for normal signups
-        account_type: user.account_type,  // "member" or "employer"
+        is_admin: user.is_admin,
+        account_type: user.account_type,
       },
       JWT_SECRET,
       { expiresIn: "7d" }
@@ -1044,8 +1082,6 @@ async function signupHandler(req: Request, res: Response) {
   }
 }
 
-// --- Signin
-// --- Signin
 async function signinHandler(req: Request, res: Response) {
   const { email, password } = req.body;
   if (!email || !password) {
@@ -1053,7 +1089,7 @@ async function signinHandler(req: Request, res: Response) {
   }
 
   try {
-    const result = await query("SELECT * FROM users WHERE email = $1", [email]);
+    const result = await query("SELECT * FROM users WHERE email = $1", [email.trim()]);
     if (result.rows.length === 0) {
       return res.status(401).json({ error: "Invalid email or password" });
     }
@@ -1065,7 +1101,15 @@ async function signinHandler(req: Request, res: Response) {
       return res.status(401).json({ error: "Invalid email or password" });
     }
 
-    const accountType = user.account_type || "member"; // 👈 safe default
+    if (user.is_email_verified === false) {
+      return res.status(403).json({
+        error: "Please verify your email address before signing in.",
+        requiresEmailVerification: true,
+        email: user.email,
+      });
+    }
+
+    const accountType = user.account_type || "member";
 
     const token = jwt.sign(
       {
@@ -1086,11 +1130,108 @@ async function signinHandler(req: Request, res: Response) {
   }
 }
 
-
-// --- Register signup and signin routes
+// --- Register signup, signin, and email verification routes
 app.post("/auth/signup", asyncHandler(signupHandler));
 app.post("/auth/signin", asyncHandler(signinHandler));
 
+app.get(
+  "/auth/verify-email",
+  asyncHandler(async (req: Request, res: Response) => {
+    const token = req.query.token as string | undefined;
+    if (!token) {
+      return res.status(400).json({ error: "Missing verification token." });
+    }
+
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET) as {
+        userId: number;
+        email: string;
+        purpose?: string;
+      };
+
+      if (decoded.purpose !== "verify_email") {
+        return res.status(400).json({ error: "Invalid verification token." });
+      }
+
+      const updateRes = await query(
+        `UPDATE users
+         SET is_email_verified = TRUE, updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, name, email, is_admin, account_type, is_email_verified`,
+        [decoded.userId]
+      );
+
+      if (updateRes.rows.length === 0) {
+        return res.status(404).json({ error: "User not found." });
+      }
+
+      const user = updateRes.rows[0];
+      const accountType = user.account_type || "member";
+
+      const sessionToken = jwt.sign(
+        {
+          userId: user.id,
+          email: user.email,
+          is_admin: user.is_admin,
+          account_type: accountType,
+        },
+        JWT_SECRET,
+        { expiresIn: "7d" }
+      );
+
+      return res.json({
+        verified: true,
+        user: { ...user, account_type: accountType },
+        token: sessionToken,
+      });
+    } catch {
+      return res.status(400).json({ error: "Invalid or expired verification link." });
+    }
+  })
+);
+
+app.post(
+  "/auth/resend-verification",
+  asyncHandler(async (req: Request, res: Response) => {
+    const { email } = req.body;
+    if (!email) {
+      return res.status(400).json({ error: "Email is required." });
+    }
+
+    const userRes = await query(
+      "SELECT id, name, email, is_email_verified FROM users WHERE email = $1",
+      [email.trim()]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({ error: "Account not found." });
+    }
+
+    const user = userRes.rows[0];
+    if (user.is_email_verified) {
+      return res.json({ message: "Email is already verified. You can sign in." });
+    }
+
+    const verifyToken = jwt.sign(
+      { userId: user.id, email: user.email, purpose: "verify_email" },
+      JWT_SECRET,
+      { expiresIn: "24h" }
+    );
+
+    const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
+      verifyToken
+    )}&redirect=${encodeURIComponent("/CreateCompany")}`;
+
+    await sendEmail(
+      user.email,
+      "Confirm your YPropel Employer Account",
+      `<p>Hi ${user.name},</p>
+       <p><a href="${verifyUrl}">Click here to confirm your email and create your company profile</a>.</p>`
+    );
+
+    return res.json({ message: "Verification email resent." });
+  })
+);
 //----------------------Routes---------------------------
 // -------- Protected route to get current user's profile ---------
 

@@ -940,7 +940,7 @@ app.post(
   })
 );
 
-// --- Signup for users and companies (business)
+// --- Signup for users and companies (business) - Users Profile
 // --- Signup
 const defaultProfilePhotos = [
   "https://res.cloudinary.com/denggbgma/image/upload/v<version>/ypropel-users/default-profile1.png",
@@ -953,6 +953,7 @@ async function signupHandler(req: Request, res: Response) {
     password,
     title,
     university,
+    graduation_year,
     major,
     experience_level,
     skills,
@@ -980,6 +981,11 @@ async function signupHandler(req: Request, res: Response) {
       defaultProfilePhotos[Math.floor(Math.random() * defaultProfilePhotos.length)];
   }
 
+  const parsedGraduationYear =
+    graduation_year !== undefined && graduation_year !== null && graduation_year !== ""
+      ? Number(graduation_year)
+      : null;
+
   try {
     const existingUser = await query("SELECT * FROM users WHERE email = $1", [email]);
     if (existingUser.rows.length > 0) {
@@ -990,11 +996,11 @@ async function signupHandler(req: Request, res: Response) {
 
     const result = await query(
       `INSERT INTO users 
-        (name, email, password_hash, title, university, major, experience_level, skills, company,
+        (name, email, password_hash, title, university, graduation_year, major, experience_level, skills, company,
          courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
          account_type, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16, NOW(), NOW())
-       RETURNING id, name, email, title, university, major, experience_level, skills, company,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17, NOW(), NOW())
+       RETURNING id, name, email, title, university, graduation_year, major, experience_level, skills, company,
                  courses_completed, country, birthdate, volunteering_work, projects_completed,
                  photo_url, account_type, is_admin`,
       [
@@ -1003,6 +1009,7 @@ async function signupHandler(req: Request, res: Response) {
         hashedPassword,
         title || null,
         university || null,
+        parsedGraduationYear,
         major || null,
         experience_level || null,
         skills || null,
@@ -1036,7 +1043,6 @@ async function signupHandler(req: Request, res: Response) {
     res.status(500).json({ error: (error as Error).message || "Unknown error" });
   }
 }
-
 
 // --- Signin
 // --- Signin
@@ -1088,6 +1094,8 @@ app.post("/auth/signin", asyncHandler(signinHandler));
 //----------------------Routes---------------------------
 // -------- Protected route to get current user's profile ---------
 
+// -------- Protected route to get current user's profile ---------
+
 
 app.get(
   "/users/me",
@@ -1101,7 +1109,7 @@ if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
 
    const result = await query(
-  `SELECT id, name, email, title, university, major, experience_level, skills, company,
+  `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
        courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
        is_premium, is_company_premium, subscription_id
    FROM users    WHERE id = $1`,
@@ -1122,7 +1130,7 @@ app.get(
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
     const result = await query(
-      `SELECT id, name, email, title, university, major, experience_level, skills, company,
+      `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
         courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url
       FROM users`
     );
@@ -1481,6 +1489,8 @@ app.post(
 
 //-------Edit My profile routes-------------
 //---------------Routes to display majors in dropdown in edit profile-------------------------
+//-------Edit My profile routes-------------
+//---------------Routes to display majors in dropdown in edit profile-------------------------
 
 app.put("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
   const userId = Number(req.params.id);
@@ -1491,6 +1501,7 @@ app.put("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
     "email",
     "title",
     "university",
+    "graduation_year",
     "major", // keep for legacy, but ideally avoid updating this
     "major_id",
     "major_other",
@@ -1547,50 +1558,6 @@ app.put("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
   }
 
   res.json(result.rows[0]);
-}));
-
-// GET /standard_majors - fetch all standard majors
-app.get("/standard_majors", asyncHandler(async (req, res) => {
-  const result = await query("SELECT id, name FROM standard_majors ORDER BY name ASC");
-  res.json(result.rows);
-}));
-
-//----insert new  majors added by users in pending majors to approve
-app.post("/pending_majors", authenticateToken, asyncHandler(async (req, res) => {
-  const userId = req.user?.userId;
-  if (!userId) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-  const { name } = req.body;
-
-  if (!name || name.trim() === "") {
-    return res.status(400).json({ error: "Major name is required" });
-  }
-
-  const existingStandard = await query(
-    `SELECT id FROM standard_majors WHERE LOWER(name) = LOWER($1)`,
-    [name.trim()]
-  );
-
-  if (existingStandard?.rowCount && existingStandard.rowCount > 0) {
-    return res.status(400).json({ error: "Major already exists" });
-  }
-
-  const existingPending = await query(
-    `SELECT id FROM pending_majors WHERE LOWER(name) = LOWER($1)`,
-    [name.trim()]
-  );
-
-  if (existingPending?.rowCount && existingPending.rowCount > 0) {
-    return res.status(400).json({ error: "Major already submitted and pending approval" });
-  }
-
-  const result = await query(
-    `INSERT INTO pending_majors (name, submitted_by) VALUES ($1, $2) RETURNING *`,
-    [name.trim(), userId]
-  );
-
-  res.status(201).json(result.rows[0]);
 }));
 
 //-----Routes to get experience level for drop down in edit profile

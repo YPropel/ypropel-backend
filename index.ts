@@ -1491,6 +1491,16 @@ app.post(
 //---------------Routes to display majors in dropdown in edit profile-------------------------
 //-------Edit My profile routes-------------
 //---------------Routes to display majors in dropdown in edit profile-------------------------
+//---------------Routes to display majors in dropdown in edit profile-------------------------
+app.get(
+  "/standard_majors",
+  asyncHandler(async (_req: Request, res: Response) => {
+    const result = await query(
+      "SELECT id, name FROM standard_majors ORDER BY name ASC"
+    );
+    res.json(result.rows);
+  })
+);
 
 app.put("/users/:id", authenticateToken, asyncHandler(async (req, res) => {
   const userId = Number(req.params.id);

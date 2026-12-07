@@ -388,6 +388,7 @@ import { sendEmail } from "./utils/sendEmail";
 app.use(limiter);
 
 //-------------------------------
+// Around line 308 in your file:
 function optionalAuthenticateToken(req: Request, res: Response, next: NextFunction) {
   const authHeader = req.headers["authorization"];
   const token = authHeader?.split(" ")[1];
@@ -395,11 +396,17 @@ function optionalAuthenticateToken(req: Request, res: Response, next: NextFuncti
 
   jwt.verify(token, JWT_SECRET, (err, decoded) => {
     if (!err && decoded) {
-      const payload = decoded as { userId: number; email?: string; is_admin?: boolean };
+      const payload = decoded as {
+        userId: number;
+        email?: string;
+        is_admin?: boolean;
+        account_type?: string; // <-- Add this
+      };
       req.user = {
         userId: payload.userId,
         email: payload.email,
         isAdmin: payload.is_admin || false,
+        accountType: payload.account_type || "member", // <-- Add this
       };
     }
     next();
@@ -970,6 +977,10 @@ async function signupHandler(req: Request, res: Response) {
     return res.status(400).json({ error: "Name, email, and password are required" });
   }
 
+  if (String(password).length < 7) {
+    return res.status(400).json({ error: "Password must be at least 7 characters" });
+  }
+
   if (!["member", "employer"].includes(accountType)) {
     return res.status(400).json({ error: "Invalid accountType" });
   }
@@ -993,7 +1004,7 @@ async function signupHandler(req: Request, res: Response) {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const isEmailVerified = accountType === "employer" ? false : true;
+    const isEmailVerified = false;
 
     const result = await query(
       `INSERT INTO users 
@@ -1028,17 +1039,18 @@ async function signupHandler(req: Request, res: Response) {
 
     const user = result.rows[0];
 
+    const verifyToken = jwt.sign(
+      { userId: user.id, email: user.email, purpose: "verify_email" },
+      JWT_SECRET,
+      { expiresIn: "24h" }
+    );
+
+    const redirectPath = accountType === "employer" ? "/CreateCompany" : "/";
+    const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
+      verifyToken
+    )}&redirect=${encodeURIComponent(redirectPath)}`;
+
     if (accountType === "employer") {
-      const verifyToken = jwt.sign(
-        { userId: user.id, email: user.email, purpose: "verify_email" },
-        JWT_SECRET,
-        { expiresIn: "24h" }
-      );
-
-      const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
-        verifyToken
-      )}&redirect=${encodeURIComponent("/CreateCompany")}`;
-
       await sendEmail(
         user.email,
         "Confirm your YPropel Employer Account",
@@ -1056,26 +1068,31 @@ async function signupHandler(req: Request, res: Response) {
         </div>
         `
       );
-
-      return res.status(201).json({
-        requiresEmailVerification: true,
-        email: user.email,
-        message: "Verification email sent. Please check your inbox to activate your account.",
-      });
+    } else {
+      await sendEmail(
+        user.email,
+        "Confirm your YPropel Account",
+        `
+        <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
+          <h2 style="color:#1e3a8a;">Welcome to YPropel</h2>
+          <p>Hi ${user.name},</p>
+          <p>Please confirm your email address to activate your YPropel member account:</p>
+          <p style="margin:24px 0;">
+            <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
+              Confirm Email &amp; Complete Registration
+            </a>
+          </p>
+          <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
+        </div>
+        `
+      );
     }
 
-    const token = jwt.sign(
-      {
-        userId: user.id,
-        email: user.email,
-        is_admin: user.is_admin,
-        account_type: user.account_type,
-      },
-      JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    res.status(201).json({ user, token });
+    return res.status(201).json({
+      requiresEmailVerification: true,
+      email: user.email,
+      message: "Verification email sent. Please check your inbox to activate your account.",
+    });
   } catch (error) {
     console.error("Error signing up user:", error);
     res.status(500).json({ error: (error as Error).message || "Unknown error" });
@@ -1199,7 +1216,7 @@ app.post(
     }
 
     const userRes = await query(
-      "SELECT id, name, email, is_email_verified FROM users WHERE email = $1",
+      "SELECT id, name, email, account_type, is_email_verified FROM users WHERE email = $1",
       [email.trim()]
     );
 
@@ -1218,15 +1235,17 @@ app.post(
       { expiresIn: "24h" }
     );
 
+    const isEmployer = user.account_type === "employer";
+    const redirectPath = isEmployer ? "/CreateCompany" : "/";
     const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
       verifyToken
-    )}&redirect=${encodeURIComponent("/CreateCompany")}`;
+    )}&redirect=${encodeURIComponent(redirectPath)}`;
 
     await sendEmail(
       user.email,
-      "Confirm your YPropel Employer Account",
+      isEmployer ? "Confirm your YPropel Employer Account" : "Confirm your YPropel Account",
       `<p>Hi ${user.name},</p>
-       <p><a href="${verifyUrl}">Click here to confirm your email and create your company profile</a>.</p>`
+       <p><a href="${verifyUrl}">Click here to confirm your email and activate your account</a>.</p>`
     );
 
     return res.json({ message: "Verification email resent." });

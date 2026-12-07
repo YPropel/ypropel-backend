@@ -2708,6 +2708,38 @@ app.get("/users/search", authenticateToken, async (req: Request, res: Response):
 });
 
 //------------
+
+// --- Public/ Employer pipeline pool read route for members opted into company pipelines
+app.get(
+  "/users/pipeline-candidates",
+  asyncHandler(async (_req: Request, res: Response) => {
+    const result = await query(
+      `SELECT
+         id,
+         name,
+         title,
+         university,
+         graduation_year,
+         major,
+         major_other,
+         experience_level,
+         skills,
+         country,
+         state,
+         city,
+         photo_url,
+         resume_url,
+         pipeline_opt_in,
+         target_roles,
+         target_role_other
+       FROM users
+       WHERE pipeline_opt_in IS TRUE
+       ORDER BY updated_at DESC NULLS LAST, id DESC`
+    );
+
+    res.json(result.rows);
+  })
+);
 app.get(
   "/users/:id",
   authenticateToken,

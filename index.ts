@@ -5324,7 +5324,7 @@ function parseOpenPipelineRoles(input: unknown): string[] {
   return [];
 }
 
-// --- Create Company Profile (requires login & employer or admin account)
+// --- Create Company Profile (requires login & verified email; promotes member to employer)
 app.post(
   "/companies",
   authenticateToken,
@@ -5338,7 +5338,6 @@ app.post(
 
     const userId = req.user?.userId;
     const isAdmin = req.user?.isAdmin;
-    const accountType = req.user?.accountType;
 
     if (!userId) {
       return res.status(401).json({ error: "Unauthorized" });
@@ -5348,9 +5347,21 @@ app.post(
       return res.status(400).json({ error: "Missing required fields" });
     }
 
-    if (!isAdmin && accountType !== "employer") {
+    const userRes = await query(
+      "SELECT id, email, is_admin, account_type, is_email_verified FROM users WHERE id = $1",
+      [userId]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(401).json({ error: "User not found" });
+    }
+
+    const currentUser = userRes.rows[0];
+
+    if (!currentUser.is_admin && !isAdmin && currentUser.is_email_verified === false) {
       return res.status(403).json({
-        error: "Only employer accounts can create company profiles.",
+        error: "Please verify your email address before creating a company profile.",
+        requiresEmailVerification: true,
       });
     }
 
@@ -5369,7 +5380,9 @@ app.post(
     const logoUrl = uploadedFiles?.logo?.[0]?.path || null;
     const bannerUrl = uploadedFiles?.banner?.[0]?.path || null;
     const emailValue =
-      typeof email === "string" && email.trim() !== "" ? email.trim() : null;
+      typeof email === "string" && email.trim() !== ""
+        ? email.trim().toLowerCase()
+        : null;
     const pipelineRoles = parseOpenPipelineRoles(open_pipeline_roles);
 
     try {
@@ -5414,7 +5427,30 @@ app.post(
         ]
       );
 
-      return res.status(201).json(result.rows[0]);
+      await query(
+        `UPDATE users
+         SET account_type = 'employer', updated_at = NOW()
+         WHERE id = $1 AND COALESCE(account_type, 'member') <> 'employer'`,
+        [userId]
+      );
+
+      const effectiveIsAdmin = Boolean(currentUser.is_admin || isAdmin);
+      const updatedToken = jwt.sign(
+        {
+          userId: currentUser.id,
+          email: currentUser.email,
+          is_admin: effectiveIsAdmin,
+          account_type: "employer",
+        },
+        JWT_SECRET,
+        { expiresIn: "7d" }
+      );
+
+      return res.status(201).json({
+        ...result.rows[0],
+        account_type: "employer",
+        token: updatedToken,
+      });
     } catch (error) {
       console.error("Error creating company profile:", error);
       return res.status(500).json({ error: "Internal Server Error" });

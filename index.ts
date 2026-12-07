@@ -814,7 +814,6 @@ app.post(
 
 
 // Begin your full original route handlers here exactly as you sent them:
-
 // ------ Google OAuth login
 app.post(
   "/auth/google-login",
@@ -830,38 +829,45 @@ app.post(
         audience: process.env.GOOGLE_CLIENT_ID,
       });
       const payload = ticket.getPayload();
-      if (!payload) {
+      if (!payload || !payload.email) {
         return res.status(401).json({ error: "Invalid Google token" });
       }
 
-      const email = payload.email!;
-      const name = payload.name!;
+      const email = payload.email.trim().toLowerCase();
+      const name = (payload.name || email.split("@")[0]).trim();
       const picture = payload.picture;
 
-      // Check if user already exists
-      const existingUserRes = await query("SELECT * FROM users WHERE email = $1", [email]);
+      // Check if user already exists (case-insensitive)
+      const existingUserRes = await query(
+        "SELECT * FROM users WHERE LOWER(email) = $1",
+        [email]
+      );
       let user;
       if (existingUserRes.rows.length === 0) {
         // Create a dummy password hash for Google OAuth users
         const dummyPassword = "google_oauth_dummy_password_" + Date.now();
         const dummyPasswordHash = await bcrypt.hash(dummyPassword, 10);
 
-        // 👇 NEW: set account_type explicitly for new Google users
         const insertRes = await query(
-          `INSERT INTO users (name, email, photo_url, password_hash, account_type, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+          `INSERT INTO users (name, email, photo_url, password_hash, account_type, is_email_verified, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, TRUE, NOW(), NOW())
            RETURNING *`,
-          [name, email, picture || null, dummyPasswordHash, "member"] // Google signups = member by default
+          [name, email, picture || null, dummyPasswordHash, "member"]
         );
         user = insertRes.rows[0];
       } else {
         user = existingUserRes.rows[0];
+        if (user.is_email_verified === false) {
+          const verifiedRes = await query(
+            `UPDATE users SET is_email_verified = TRUE, updated_at = NOW() WHERE id = $1 RETURNING *`,
+            [user.id]
+          );
+          user = verifiedRes.rows[0];
+        }
       }
 
-      // 👇 If old users have NULL account_type, treat them as "member"
       const accountType = user.account_type || "member";
 
-      // Sign JWT token
       const token = jwt.sign(
         {
           userId: user.id,
@@ -908,7 +914,7 @@ app.post(
       { expiresIn: "1h" }
     );
 
-    const resetLink = `http://localhost:3000/reset-password?token=${token}`;
+    const resetLink = `${FRONTEND_BASE_URL}/reset-password?token=${token}`;
 
     await sendEmail(
       email,

@@ -949,6 +949,15 @@ app.post(
 
 // --- Signup for users and companies (business) - Users Profile
 // --- Signup
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 const defaultProfilePhotos = [
   "https://res.cloudinary.com/denggbgma/image/upload/v<version>/ypropel-users/default-profile1.png",
 ];
@@ -973,9 +982,11 @@ async function signupHandler(req: Request, res: Response) {
     accountType = "member", // "member" | "employer"
   } = req.body;
 
-  if (!name || !email || !password) {
+  if (!name || !email || !password || typeof email !== "string") {
     return res.status(400).json({ error: "Name, email, and password are required" });
   }
+
+  const normalizedEmail = email.trim().toLowerCase();
 
   if (String(password).length < 7) {
     return res.status(400).json({ error: "Password must be at least 7 characters" });
@@ -998,7 +1009,9 @@ async function signupHandler(req: Request, res: Response) {
       : null;
 
   try {
-    const existingUser = await query("SELECT id FROM users WHERE email = $1", [email.trim()]);
+    const existingUser = await query("SELECT id FROM users WHERE LOWER(email) = $1", [
+      normalizedEmail,
+    ]);
     if (existingUser.rows.length > 0) {
       return res.status(400).json({ error: "Email already registered" });
     }
@@ -1017,7 +1030,7 @@ async function signupHandler(req: Request, res: Response) {
                  photo_url, account_type, is_email_verified, is_admin`,
       [
         name.trim(),
-        email.trim(),
+        normalizedEmail,
         hashedPassword,
         title || null,
         university || null,
@@ -1050,63 +1063,77 @@ async function signupHandler(req: Request, res: Response) {
       verifyToken
     )}&redirect=${encodeURIComponent(redirectPath)}`;
 
-    if (accountType === "employer") {
-      await sendEmail(
-        user.email,
-        "Confirm your YPropel Employer Account",
-        `
-        <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
-          <h2 style="color:#1e3a8a;">Welcome to YPropel for Employers</h2>
-          <p>Hi ${user.name},</p>
-          <p>Please confirm your work email address to activate your employer account and complete your company profile:</p>
-          <p style="margin:24px 0;">
-            <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
-              Confirm Email &amp; Create Company Profile
-            </a>
-          </p>
-          <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
-        </div>
-        `
-      );
-    } else {
-      await sendEmail(
-        user.email,
-        "Confirm your YPropel Account",
-        `
-        <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
-          <h2 style="color:#1e3a8a;">Welcome to YPropel</h2>
-          <p>Hi ${user.name},</p>
-          <p>Please confirm your email address to activate your YPropel member account:</p>
-          <p style="margin:24px 0;">
-            <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
-              Confirm Email &amp; Complete Registration
-            </a>
-          </p>
-          <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
-        </div>
-        `
-      );
+    const safeName = escapeHtml(user.name);
+    let emailSent = true;
+
+    try {
+      if (accountType === "employer") {
+        await sendEmail(
+          user.email,
+          "Confirm your YPropel Employer Account",
+          `
+          <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
+            <h2 style="color:#1e3a8a;">Welcome to YPropel for Employers</h2>
+            <p>Hi ${safeName},</p>
+            <p>Please confirm your work email address to activate your employer account and complete your company profile:</p>
+            <p style="margin:24px 0;">
+              <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
+                Confirm Email &amp; Create Company Profile
+              </a>
+            </p>
+            <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
+          </div>
+          `
+        );
+      } else {
+        await sendEmail(
+          user.email,
+          "Confirm your YPropel Account",
+          `
+          <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
+            <h2 style="color:#1e3a8a;">Welcome to YPropel</h2>
+            <p>Hi ${safeName},</p>
+            <p>Please confirm your email address to activate your YPropel member account:</p>
+            <p style="margin:24px 0;">
+              <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
+                Confirm Email &amp; Complete Registration
+              </a>
+            </p>
+            <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
+          </div>
+          `
+        );
+      }
+    } catch (emailErr) {
+      emailSent = false;
+      console.error("Failed to send verification email:", emailErr);
     }
 
     return res.status(201).json({
       requiresEmailVerification: true,
+      emailSent,
       email: user.email,
-      message: "Verification email sent. Please check your inbox to activate your account.",
+      message: emailSent
+        ? "Verification email sent. Please check your inbox to activate your account."
+        : "Account created, but sending the verification email failed. Please click Resend Confirmation Email.",
     });
   } catch (error) {
     console.error("Error signing up user:", error);
     res.status(500).json({ error: (error as Error).message || "Unknown error" });
   }
 }
-
+//--------
 async function signinHandler(req: Request, res: Response) {
   const { email, password } = req.body;
-  if (!email || !password) {
+  if (!email || !password || typeof email !== "string") {
     return res.status(400).json({ error: "Email and password are required" });
   }
 
   try {
-    const result = await query("SELECT * FROM users WHERE email = $1", [email.trim()]);
+    const normalizedEmail = email.trim().toLowerCase();
+    const result = await query("SELECT * FROM users WHERE LOWER(email) = $1", [
+      normalizedEmail,
+    ]);
     if (result.rows.length === 0) {
       return res.status(401).json({ error: "Invalid email or password" });
     }
@@ -1206,18 +1233,25 @@ app.get(
     }
   })
 );
+const resolveSafeRedirect = (value: unknown, fallback: string) => {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return fallback;
+  return trimmed;
+};
 
 app.post(
   "/auth/resend-verification",
   asyncHandler(async (req: Request, res: Response) => {
-    const { email } = req.body;
-    if (!email) {
+    const { email, redirectTo } = req.body;
+    if (!email || typeof email !== "string") {
       return res.status(400).json({ error: "Email is required." });
     }
 
+    const normalizedEmail = email.trim().toLowerCase();
     const userRes = await query(
-      "SELECT id, name, email, account_type, is_email_verified FROM users WHERE email = $1",
-      [email.trim()]
+      "SELECT id, name, email, account_type, is_email_verified FROM users WHERE LOWER(email) = $1",
+      [normalizedEmail]
     );
 
     if (userRes.rows.length === 0) {
@@ -1236,7 +1270,8 @@ app.post(
     );
 
     const isEmployer = user.account_type === "employer";
-    const redirectPath = isEmployer ? "/CreateCompany" : "/";
+    const defaultRedirect = isEmployer ? "/CreateCompany" : "/";
+    const redirectPath = resolveSafeRedirect(redirectTo, defaultRedirect);
     const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
       verifyToken
     )}&redirect=${encodeURIComponent(redirectPath)}`;
@@ -1244,8 +1279,9 @@ app.post(
     await sendEmail(
       user.email,
       isEmployer ? "Confirm your YPropel Employer Account" : "Confirm your YPropel Account",
-      `<p>Hi ${user.name},</p>
-       <p><a href="${verifyUrl}">Click here to confirm your email and activate your account</a>.</p>`
+      `<p>Hi ${escapeHtml(user.name)},</p>
+       <p><a href="${verifyUrl}">Click here to confirm your email and activate your account</a>.</p>
+       <p style="font-size:12px;color:#666;">If you don't see this email in your inbox, please check your spam or junk folder.</p>`
     );
 
     return res.json({ message: "Verification email resent." });

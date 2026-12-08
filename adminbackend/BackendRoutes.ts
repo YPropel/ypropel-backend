@@ -8,13 +8,11 @@ import Parser from "rss-parser";
 const parser = new Parser({
   headers: {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)...",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.5",
-    "Connection": "keep-alive"
-  }
+    Connection: "keep-alive",
+  },
 });
-
-
 
 const router = express.Router();
 const JWT_SECRET = process.env.JWT_SECRET || "your_jwt_secret_key";
@@ -28,6 +26,57 @@ function toSingleString(value: unknown): string {
   if (Array.isArray(value)) return value[0] || "";
   if (typeof value === "string") return value;
   return String(value);
+}
+
+function decodeHtmlEntities(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&amp;/gi, "&");
+}
+
+function stripHtml(raw: string): string {
+  if (!raw) return "";
+  let text = decodeHtmlEntities(raw);
+  if (text.includes("&lt;") || text.includes("&gt;") || text.includes("&amp;")) {
+    text = decodeHtmlEntities(text);
+  }
+
+  return text
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|h[1-6]|tr|section|article)>/gi, "\n")
+    .replace(/<li[^>]*>/gi, "• ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/\n\s*\n+/g, "\n\n")
+    .trim();
+}
+
+function normalizeCountry(raw?: string): string {
+  if (!raw) return "";
+  const val = raw.trim().toLowerCase();
+  if (["us", "usa", "united states", "united states of america"].includes(val)) {
+    return "USA";
+  }
+  return raw.trim();
+}
+
+function normalizeJobType(raw: any, title: string): string {
+  const combined = `${Array.isArray(raw) ? raw.join(" ") : raw || ""} ${title}`.toLowerCase();
+  if (combined.includes("intern")) return "internship";
+  if (combined.includes("part_time") || combined.includes("part-time") || combined.includes("hourly")) {
+    return "hourly";
+  }
+  return "entry_level";
 }
 
 // Helper: Infer category based on job title keywords (mapped to your job_categories)
@@ -129,14 +178,14 @@ function inferCategoryFromTitle(title: string): string | null {
 // Map inferred category to valid categories fetched from DB
 function mapCategoryToValid(inferredCategory: string | null, validCategories: string[]): string | null {
   if (!inferredCategory) return null;
-  const match = validCategories.find(cat => cat.toLowerCase() === inferredCategory.toLowerCase());
+  const match = validCategories.find((cat) => cat.toLowerCase() === inferredCategory.toLowerCase());
   return match || null;
 }
 
 // Fetch job categories from the database
 async function fetchJobCategories(): Promise<string[]> {
   const result = await query("SELECT name FROM job_categories");
-  return result.rows.map(row => row.name);
+  return result.rows.map((row) => row.name);
 }
 
 // Async wrapper to catch errors
@@ -323,7 +372,6 @@ router.post(
     const userIp = req.ip || (req.headers["x-forwarded-for"] as string) || "8.8.8.8";
     const userAgent = req.headers["user-agent"] || "ypropel-backend/1.0";
 
-    // Keep your original exclude keywords
     const excludeKeywords = [
       "technician",
       "shift",
@@ -333,7 +381,6 @@ router.post(
       "nurse",
     ];
 
-    // Keep your original include keywords
     const includeKeywords = [
       "engineer",
       "software",
@@ -433,7 +480,6 @@ router.post(
       return keywords.some((kw) => lowerText.includes(kw));
     }
 
-    // Fetch valid categories from DB once
     const validCategories = await fetchJobCategories();
 
     for (let page = 1; page <= pages; page++) {
@@ -478,12 +524,10 @@ router.post(
               continue;
             }
 
-            // Parse city and state from job.locations string
             const locParts = (job.locations || "").split(",").map((s: string) => s.trim());
             const city = locParts[0] || null;
             const stateFull = locParts[1] || null;
 
-            // Map full state name or abbreviation to abbreviation
             let stateAbbreviation: string | null = null;
             if (stateFull) {
               if (stateFull.length === 2) {
@@ -499,7 +543,6 @@ router.post(
               }
             }
 
-            // Infer category from title and map to DB category
             const inferredCategoryRaw = inferCategoryFromTitle(job.title);
             const inferredCategory = mapCategoryToValid(inferredCategoryRaw, validCategories);
 
@@ -553,8 +596,6 @@ router.post(
   })
 );
 
-// --- Other existing routes unchanged ---
-
 // ----------------- SIMPLYHIRED IMPORT -------------------
 router.post(
   "/import-simplyhired-jobs",
@@ -563,21 +604,17 @@ router.post(
     const parser = new Parser();
     const { q = "software engineer", location = "" } = req.body;
 
-    // Construct SimplyHired RSS feed URL - update as needed
     const baseUrl = "https://www.simplyhired.com/search/rss";
     const urlParams = new URLSearchParams();
     urlParams.append("q", q);
     if (location) urlParams.append("l", location);
-    
-    
+
     const rssUrl = req.body.rssUrl;
-if (!rssUrl) {
-  return res.status(400).json({ error: "rssUrl parameter is required." });
-}
-const feed = await parser.parseURL(rssUrl);
+    if (!rssUrl) {
+      return res.status(400).json({ error: "rssUrl parameter is required." });
+    }
+    const feed = await parser.parseURL(rssUrl);
 
-
-    // Fetch valid categories from DB once
     const validCategories = await fetchJobCategories();
 
     let inserted = 0;
@@ -588,29 +625,25 @@ const feed = await parser.parseURL(rssUrl);
 
       if (!sourceJobId) continue;
 
-      // Check if job already exists
       const existing = await query(
         "SELECT id FROM jobs WHERE source_job_id = $1 LIMIT 1",
         [sourceJobId]
       );
 
-      // Map category from feed item categories or infer from title
       const categoryName = item.categories && item.categories.length > 0 ? item.categories[0] : "";
-     let categoryId: string | null = null;
+      let categoryId: string | null = null;
 
       if (categoryName) {
         categoryId = await query(
           "SELECT id FROM job_categories WHERE LOWER(name) = LOWER($1) LIMIT 1",
           [categoryName.trim()]
-        ).then(res => (res.rows.length > 0 ? res.rows[0].id : null));
+        ).then((res) => (res.rows.length > 0 ? res.rows[0].id : null));
       }
       if (!categoryId) {
-        // fallback: infer category from title
         const inferred = inferCategoryFromTitle(item.title || "");
         categoryId = mapCategoryToValid(inferred, validCategories);
       }
 
-      // Simple location inference
       let jobLocation = "onsite";
       const textToCheck = `${item.title} ${item.contentSnippet}`.toLowerCase();
       if (textToCheck.includes("remote")) jobLocation = "remote";
@@ -665,7 +698,6 @@ const feed = await parser.parseURL(rssUrl);
         );
         inserted++;
       } else {
-        // Optionally update existing record here
         updated++;
       }
     }
@@ -674,43 +706,7 @@ const feed = await parser.parseURL(rssUrl);
   })
 );
 
-function stripHtml(html: string): string {
-  if (!html) return "";
-  return html
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
-    .replace(/<li[^>]*>/gi, "• ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n\s*\n+/g, "\n\n")
-    .trim();
-}
-
-function normalizeCountry(raw?: string): string {
-  if (!raw) return "";
-  const val = raw.trim().toLowerCase();
-  if (["us", "usa", "united states", "united states of america"].includes(val)) {
-    return "USA";
-  }
-  return raw.trim();
-}
-
-function normalizeJobType(raw: any, title: string): string {
-  const combined = `${Array.isArray(raw) ? raw.join(" ") : raw || ""} ${title}`.toLowerCase();
-  if (combined.includes("intern")) return "internship";
-  if (combined.includes("part_time") || combined.includes("part-time") || combined.includes("hourly")) {
-    return "hourly";
-  }
-  return "entry_level";
-}
-
-// Admin-only: extract job details from a company or job board URL
+// ----------------- EXTRACT JOB FROM URL -------------------
 router.post(
   "/extract-job-from-url",
   adminOnly,
@@ -744,7 +740,6 @@ router.post(
     };
 
     try {
-      // 1. Greenhouse public API fast-path
       const ghMatch = parsedUrl.hostname.includes("greenhouse.io")
         ? parsedUrl.pathname.match(/^\/([^/]+)\/jobs\/(\d+)/)
         : null;
@@ -778,7 +773,6 @@ router.post(
         }
       }
 
-      // 2. General HTML + JSON-LD (JobPosting schema) extraction
       if (!extracted.title) {
         const pageRes = await axios.get(rawUrl, {
           headers: {
@@ -895,7 +889,6 @@ router.post(
         }
       }
 
-      // 3. Auto-match closest category from job_categories
       if (extracted.title) {
         const validCategories = await fetchJobCategories();
         const inferred = inferCategoryFromTitle(extracted.title);
@@ -914,4 +907,5 @@ router.post(
     }
   })
 );
+
 export default router;

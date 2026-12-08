@@ -4069,35 +4069,33 @@ app.post(
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
     if (!req.user?.isAdmin) return res.status(403).json({ error: "Admins only" });
+    
     const { name, pillar_slug } = req.body;
     if (!name || name.trim() === "") {
-      return res.status(400).json({ error: "Name is required" });
+      return res.status(400).json({ error: "Category name is required" });
     }
-
-    const pillarSlug =
-      typeof pillar_slug === "string" && pillar_slug.trim()
-        ? pillar_slug.trim()
-        : "general-other";
+    if (typeof pillar_slug !== "string" || !pillar_slug.trim()) {
+      return res.status(400).json({ error: "Pillar selection is required" });
+    }
 
     try {
       const result = await query(
         "INSERT INTO job_categories (name, pillar_slug) VALUES ($1, $2) RETURNING id, name, pillar_slug",
-        [name.trim(), pillarSlug]
+        [name.trim(), pillar_slug.trim()]
       );
       res.status(201).json(result.rows[0]);
     } catch (error: any) {
       if (error.code === "23505") {
-        // unique_violation
         return res.status(409).json({ error: "Category already exists" });
       }
       if (error.code === "23503") {
-        // foreign_key_violation (invalid pillar_slug)
         return res.status(400).json({ error: "Invalid pillar selected" });
       }
       throw error;
     }
   })
 );
+
 //--- delete job category from the admin job category drop down list
 app.delete(
   "/admin/job-categories/:id",

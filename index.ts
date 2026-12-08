@@ -5827,6 +5827,243 @@ app.delete(
     res.status(200).json({ message: "Job deleted successfully" });
   })
 );
+
+// ============================================================================
+// COMPANY TALENT POOLS (PILLAR-BASED CANDIDATE MANAGEMENT FOR EMPLOYERS)
+// ============================================================================
+
+async function ensureCompanyPoolTable() {
+  await query(`
+    CREATE TABLE IF NOT EXISTS company_pool_candidates (
+      id SERIAL PRIMARY KEY,
+      company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      candidate_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      pillar VARCHAR(100) NOT NULL DEFAULT 'software-engineering',
+      stage VARCHAR(50) NOT NULL DEFAULT 'New',
+      notes TEXT DEFAULT '',
+      added_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT NOW(),
+      updated_at TIMESTAMP DEFAULT NOW(),
+      UNIQUE (company_id, candidate_user_id, pillar)
+    );
+  `);
+}
+
+ensureCompanyPoolTable().catch((err) =>
+  console.error("Failed to ensure company_pool_candidates table:", err)
+);
+
+async function getEmployerCompany(userId: number) {
+  const res = await query(
+    `SELECT id, name, logo_url, industry, location
+     FROM companies
+     WHERE user_id = $1
+     ORDER BY id ASC
+     LIMIT 1`,
+    [userId]
+  );
+  if (res.rows.length > 0) return res.rows[0];
+
+  try {
+    const userCompanyRes = await query(
+      `SELECT c.id, c.name, c.logo_url, c.industry, c.location
+       FROM users u
+       JOIN companies c ON c.id = u.company_id
+       WHERE u.id = $1
+       LIMIT 1`,
+      [userId]
+    );
+    if (userCompanyRes.rows.length > 0) return userCompanyRes.rows[0];
+  } catch {
+    // ignore if company_id column does not exist on users
+  }
+
+  return null;
+}
+
+// 1) Check if logged-in employer has a company
+app.get(
+  "/company-pools/my-company",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = Number(req.user?.userId);
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    const company = await getEmployerCompany(userId);
+    if (!company) {
+      return res.json({ hasCompany: false, company: null });
+    }
+    return res.json({ hasCompany: true, company });
+  })
+);
+
+// 2) Add a pipeline candidate to the employer's pillar pool
+app.post(
+  "/company-pools/add",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    await ensureCompanyPoolTable();
+    const userId = Number(req.user?.userId);
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    const candidateUserId = Number(req.body?.candidateId);
+    const pillar = String(req.body?.pillar || "software-engineering").trim();
+    const initialNotes = String(req.body?.notes || "").trim();
+
+    if (!candidateUserId) {
+      return res.status(400).json({ error: "candidateId is required" });
+    }
+
+    const company = await getEmployerCompany(userId);
+    if (!company) {
+      return res.status(404).json({
+        code: "NO_COMPANY",
+        error: "No company profile found for this account.",
+      });
+    }
+
+    const upsertRes = await query(
+      `INSERT INTO company_pool_candidates
+        (company_id, candidate_user_id, pillar, stage, notes, added_by, created_at, updated_at)
+       VALUES ($1, $2, $3, 'New', $4, $5, NOW(), NOW())
+       ON CONFLICT (company_id, candidate_user_id, pillar)
+       DO UPDATE SET updated_at = NOW()
+       RETURNING *`,
+      [company.id, candidateUserId, pillar, initialNotes, userId]
+    );
+
+    return res.status(201).json({
+      company,
+      entry: upsertRes.rows[0],
+    });
+  })
+);
+
+// 3) List all pooled candidates for the employer's company
+app.get(
+  "/company-pools",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    await ensureCompanyPoolTable();
+    const userId = Number(req.user?.userId);
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    const company = await getEmployerCompany(userId);
+    if (!company) {
+      return res.status(404).json({
+        code: "NO_COMPANY",
+        error: "No company profile found for this account.",
+      });
+    }
+
+    const entriesRes = await query(
+      `SELECT
+         p.id,
+         p.company_id,
+         p.candidate_user_id,
+         p.pillar,
+         p.stage,
+         p.notes,
+         p.created_at,
+         p.updated_at,
+         u.name,
+         u.email,
+         u.title,
+         u.major,
+         u.university,
+         u.graduation_year,
+         u.experience_level,
+         u.skills,
+         u.city,
+         u.state,
+         u.country,
+         u.photo_url,
+         u.resume_url
+       FROM company_pool_candidates p
+       JOIN users u ON u.id = p.candidate_user_id
+       WHERE p.company_id = $1
+       ORDER BY p.updated_at DESC, p.created_at DESC`,
+      [company.id]
+    );
+
+    return res.json({
+      company,
+      candidates: entriesRes.rows,
+    });
+  })
+);
+
+// 4) Update candidate stage or recruiter notes in a pool
+app.patch(
+  "/company-pools/:id",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = Number(req.user?.userId);
+    const entryId = Number(req.params.id);
+    if (!userId || !entryId) return res.status(400).json({ error: "Invalid request" });
+
+    const company = await getEmployerCompany(userId);
+    if (!company) return res.status(404).json({ error: "Company not found" });
+
+    const allowedStages = [
+      "New",
+      "Shortlisted",
+      "Contacted",
+      "Interviewing",
+      "Offer",
+      "Hired",
+      "Archived",
+    ];
+
+    const stage = req.body?.stage ? String(req.body.stage).trim() : undefined;
+    const notes = req.body?.notes !== undefined ? String(req.body.notes) : undefined;
+    const pillar = req.body?.pillar ? String(req.body.pillar).trim() : undefined;
+
+    if (stage && !allowedStages.includes(stage)) {
+      return res.status(400).json({ error: "Invalid stage value" });
+    }
+
+    const updateRes = await query(
+      `UPDATE company_pool_candidates
+       SET
+         stage = COALESCE($1, stage),
+         notes = COALESCE($2, notes),
+         pillar = COALESCE($3, pillar),
+         updated_at = NOW()
+       WHERE id = $4 AND company_id = $5
+       RETURNING *`,
+      [stage ?? null, notes ?? null, pillar ?? null, entryId, company.id]
+    );
+
+    if (updateRes.rows.length === 0) {
+      return res.status(404).json({ error: "Pool entry not found" });
+    }
+
+    return res.json({ entry: updateRes.rows[0] });
+  })
+);
+
+// 5) Remove a candidate from a pool
+app.delete(
+  "/company-pools/:id",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = Number(req.user?.userId);
+    const entryId = Number(req.params.id);
+    if (!userId || !entryId) return res.status(400).json({ error: "Invalid request" });
+
+    const company = await getEmployerCompany(userId);
+    if (!company) return res.status(404).json({ error: "Company not found" });
+
+    await query(
+      `DELETE FROM company_pool_candidates WHERE id = $1 AND company_id = $2`,
+      [entryId, company.id]
+    );
+
+    return res.json({ success: true });
+  })
+);
+
 //--------------end of companies profiles routes----------------
 //-------------------------------------------------
 //------Routes for students (Members) subscriptions (Premium)-------------------------

@@ -5789,6 +5789,100 @@ app.post(
     }
   })
 );
+//-----edit company added job posts
+app.put(
+  "/companies/jobs/:jobId",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    if (!req.user) {
+      return res.status(401).json({ error: "User not authenticated" });
+    }
+
+    const jobId = parseInt(req.params.jobId, 10);
+    if (isNaN(jobId)) {
+      return res.status(400).json({ error: "Invalid job ID" });
+    }
+
+    const jobRes = await query("SELECT * FROM jobs WHERE id = $1", [jobId]);
+    if (jobRes.rows.length === 0) {
+      return res.status(404).json({ error: "Job not found" });
+    }
+
+    const companyId = jobRes.rows[0].company_id;
+    const ownerRes = await query(
+      "SELECT user_id FROM companies WHERE id = $1",
+      [companyId]
+    );
+
+    const isOwner =
+      ownerRes.rows.length > 0 && ownerRes.rows[0].user_id === req.user.userId;
+
+    if (!req.user.isAdmin && !isOwner) {
+      return res
+        .status(403)
+        .json({ error: "User is not authorized to edit this job" });
+    }
+
+    const {
+      title,
+      description,
+      category,
+      location,
+      requirements,
+      applyUrl,
+      apply_url,
+      salary,
+      jobType,
+      job_type,
+      country,
+      state,
+      city,
+      is_active,
+    } = req.body;
+
+    const nextLocation = location ?? jobRes.rows[0].location;
+    if (nextLocation && !ALLOWED_LOCATIONS.includes(nextLocation)) {
+      return res.status(400).json({
+        error: "Invalid location value. Allowed: Remote, Onsite, Hybrid",
+      });
+    }
+
+    const updated = await query(
+      `UPDATE jobs
+       SET title = COALESCE($1, title),
+           description = COALESCE($2, description),
+           category = COALESCE($3, category),
+           location = COALESCE($4, location),
+           requirements = COALESCE($5, requirements),
+           apply_url = COALESCE($6, apply_url),
+           salary = COALESCE($7, salary),
+           job_type = COALESCE($8, job_type),
+           country = COALESCE($9, country),
+           state = COALESCE($10, state),
+           city = COALESCE($11, city),
+           is_active = COALESCE($12, is_active)
+       WHERE id = $13
+       RETURNING *`,
+      [
+        title ?? null,
+        description ?? null,
+        category ?? null,
+        location ?? null,
+        requirements ?? null,
+        applyUrl ?? apply_url ?? null,
+        salary ?? null,
+        jobType ?? job_type ?? null,
+        country ?? null,
+        state ?? null,
+        city ?? null,
+        typeof is_active === "boolean" ? is_active : null,
+        jobId,
+      ]
+    );
+
+    res.json({ success: true, job: updated.rows[0] });
+  })
+);
 
 // Delete a company job (owner only)
 app.delete(

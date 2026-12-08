@@ -4027,13 +4027,39 @@ async function resolvePillarSlugForCategory(
 }
 //-----------Job positng for Admin----------
 //------------------
-//------- Get all job categories for admin page cateogey drop-down list
+//------- Get all job categories (optionally filtered by pillar_slug)
 app.get(
   "/job-categories",
-  asyncHandler(async (_req: Request, res: Response) => {
-    const result = await query(
-      "SELECT id, name, pillar_slug FROM job_categories ORDER BY name ASC"
-    );
+  asyncHandler(async (req: Request, res: Response) => {
+    const pillarSlug =
+      typeof req.query.pillar_slug === "string" && req.query.pillar_slug.trim()
+        ? req.query.pillar_slug.trim()
+        : null;
+
+    const result = pillarSlug
+      ? await query(
+          `SELECT jc.id,
+                  jc.name,
+                  jc.pillar_slug,
+                  pp.label AS pillar_label,
+                  pp.short_label AS pillar_short_label
+           FROM job_categories jc
+           LEFT JOIN pipeline_pillars pp ON pp.slug = jc.pillar_slug
+           WHERE jc.pillar_slug = $1
+           ORDER BY jc.name ASC`,
+          [pillarSlug]
+        )
+      : await query(
+          `SELECT jc.id,
+                  jc.name,
+                  jc.pillar_slug,
+                  pp.label AS pillar_label,
+                  pp.short_label AS pillar_short_label
+           FROM job_categories jc
+           LEFT JOIN pipeline_pillars pp ON pp.slug = jc.pillar_slug
+           ORDER BY jc.name ASC`
+        );
+
     res.json(result.rows);
   })
 );

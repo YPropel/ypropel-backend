@@ -674,5 +674,244 @@ const feed = await parser.parseURL(rssUrl);
   })
 );
 
+function stripHtml(html: string): string {
+  if (!html) return "";
+  return html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
+    .replace(/<li[^>]*>/gi, "• ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s*\n+/g, "\n\n")
+    .trim();
+}
 
+function normalizeCountry(raw?: string): string {
+  if (!raw) return "";
+  const val = raw.trim().toLowerCase();
+  if (["us", "usa", "united states", "united states of america"].includes(val)) {
+    return "USA";
+  }
+  return raw.trim();
+}
+
+function normalizeJobType(raw: any, title: string): string {
+  const combined = `${Array.isArray(raw) ? raw.join(" ") : raw || ""} ${title}`.toLowerCase();
+  if (combined.includes("intern")) return "internship";
+  if (combined.includes("part_time") || combined.includes("part-time") || combined.includes("hourly")) {
+    return "hourly";
+  }
+  return "entry_level";
+}
+
+// Admin-only: extract job details from a company or job board URL
+router.post(
+  "/extract-job-from-url",
+  adminOnly,
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!rawUrl) {
+      return res.status(400).json({ error: "Job URL is required" });
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      return res.status(400).json({ error: "Invalid URL format" });
+    }
+
+    const extracted = {
+      title: "",
+      company: "",
+      description: "",
+      requirements: "",
+      location: "",
+      country: "",
+      state: "",
+      city: "",
+      salary: "",
+      job_type: "entry_level",
+      expires_at: "",
+      apply_url: rawUrl,
+      category: "",
+    };
+
+    try {
+      // 1. Greenhouse public API fast-path
+      const ghMatch = parsedUrl.hostname.includes("greenhouse.io")
+        ? parsedUrl.pathname.match(/^\/([^/]+)\/jobs\/(\d+)/)
+        : null;
+
+      if (ghMatch) {
+        const [, boardToken, jobId] = ghMatch;
+        const { data } = await axios.get(
+          `https://boards-api.greenhouse.io/v1/boards/${boardToken}/jobs/${jobId}`
+        );
+        extracted.title = data.title || "";
+        extracted.company =
+          data.company_name ||
+          boardToken.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+        extracted.description = stripHtml(data.content || "");
+        extracted.apply_url = data.absolute_url || rawUrl;
+
+        const locName = data.location?.name || "";
+        if (/remote/i.test(locName)) extracted.location = "Remote";
+        else if (/hybrid/i.test(locName)) extracted.location = "Hybrid";
+        else if (locName) extracted.location = "Onsite";
+
+        const parts = locName.split(",").map((s: string) => s.trim());
+        if (parts.length >= 2) {
+          extracted.city = parts[0];
+          if (parts[1].length === 2) {
+            extracted.state = parts[1].toUpperCase();
+            extracted.country = "USA";
+          } else {
+            extracted.country = normalizeCountry(parts[parts.length - 1]);
+          }
+        }
+      }
+
+      // 2. General HTML + JSON-LD (JobPosting schema) extraction
+      if (!extracted.title) {
+        const pageRes = await axios.get(rawUrl, {
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            Accept: "text/html,application/xhtml+xml",
+          },
+          timeout: 12000,
+        });
+
+        const html: string = typeof pageRes.data === "string" ? pageRes.data : "";
+        const ldBlocks = [
+          ...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi),
+        ];
+        let jobPosting: any = null;
+
+        for (const match of ldBlocks) {
+          try {
+            const parsed = JSON.parse(match[1].trim());
+            const items = Array.isArray(parsed)
+              ? parsed
+              : parsed["@graph"]
+              ? parsed["@graph"]
+              : [parsed];
+            const found = items.find(
+              (item: any) =>
+                item &&
+                (item["@type"] === "JobPosting" ||
+                  (Array.isArray(item["@type"]) && item["@type"].includes("JobPosting")))
+            );
+            if (found) {
+              jobPosting = found;
+              break;
+            }
+          } catch {
+            // Skip malformed JSON-LD block
+          }
+        }
+
+        if (jobPosting) {
+          extracted.title = stripHtml(jobPosting.title || "");
+          extracted.company = stripHtml(
+            typeof jobPosting.hiringOrganization === "string"
+              ? jobPosting.hiringOrganization
+              : jobPosting.hiringOrganization?.name || ""
+          );
+          extracted.description = stripHtml(jobPosting.description || "");
+          extracted.requirements = stripHtml(
+            [
+              jobPosting.qualifications,
+              jobPosting.experienceRequirements,
+              jobPosting.educationRequirements,
+              jobPosting.skills,
+            ]
+              .filter(Boolean)
+              .map((v) => (typeof v === "string" ? v : v.description || v.name || ""))
+              .join("\n")
+          );
+
+          if (jobPosting.validThrough) {
+            extracted.expires_at = String(jobPosting.validThrough).split("T")[0];
+          }
+
+          const locType = String(jobPosting.jobLocationType || "").toUpperCase();
+          if (locType.includes("TELECOMMUTE") || /remote/i.test(extracted.title)) {
+            extracted.location = "Remote";
+          } else {
+            extracted.location = "Onsite";
+          }
+
+          const jobLoc = Array.isArray(jobPosting.jobLocation)
+            ? jobPosting.jobLocation[0]
+            : jobPosting.jobLocation;
+          const addr = jobLoc?.address;
+          if (addr) {
+            extracted.city = addr.addressLocality || "";
+            extracted.state = (addr.addressRegion || "").trim();
+            extracted.country = normalizeCountry(
+              typeof addr.addressCountry === "string"
+                ? addr.addressCountry
+                : addr.addressCountry?.name
+            );
+          }
+
+          const baseSalary = jobPosting.baseSalary;
+          if (baseSalary) {
+            const val = baseSalary.value;
+            const currency = baseSalary.currency || "USD";
+            const unit = val?.unitText ? `/${val.unitText.toLowerCase()}` : "";
+            if (val?.minValue && val?.maxValue) {
+              extracted.salary = `${currency} ${val.minValue} - ${val.maxValue}${unit}`;
+            } else if (val?.value) {
+              extracted.salary = `${currency} ${val.value}${unit}`;
+            }
+          }
+
+          extracted.job_type = normalizeJobType(jobPosting.employmentType, extracted.title);
+        } else {
+          const ogTitle =
+            html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+            html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] ||
+            "";
+          const ogSite =
+            html.match(/<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+            "";
+          const ogDesc =
+            html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1] ||
+            "";
+
+          extracted.title = stripHtml(ogTitle);
+          extracted.company = stripHtml(ogSite);
+          extracted.description = stripHtml(ogDesc);
+          extracted.job_type = normalizeJobType("", extracted.title);
+        }
+      }
+
+      // 3. Auto-match closest category from job_categories
+      if (extracted.title) {
+        const validCategories = await fetchJobCategories();
+        const inferred = inferCategoryFromTitle(extracted.title);
+        const mapped = mapCategoryToValid(inferred, validCategories);
+        if (mapped) {
+          extracted.category = mapped;
+        }
+      }
+
+      res.json(extracted);
+    } catch (err: any) {
+      console.error("❌ Failed to extract job from URL:", err.message || err);
+      res.status(400).json({
+        error: "Could not fetch or parse that job URL. Try a direct company or ATS job link.",
+      });
+    }
+  })
+);
 export default router;

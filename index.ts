@@ -5829,6 +5829,20 @@ app.delete(
 );
 
 // ============================================================================
+// Pipeline Pillars
+app.get(
+  "/pipeline-pillars",
+  asyncHandler(async (_req: Request, res: Response) => {
+    const result = await query(
+      `SELECT slug, label, short_label, description, keywords, sort_order
+       FROM pipeline_pillars
+       WHERE is_active = TRUE
+       ORDER BY sort_order ASC, label ASC`
+    );
+    return res.json(result.rows);
+  })
+);
+// ============================================================================
 // COMPANY TALENT POOLS (PILLAR-BASED CANDIDATE MANAGEMENT FOR EMPLOYERS)
 // ============================================================================
 

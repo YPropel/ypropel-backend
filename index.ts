@@ -3744,16 +3744,29 @@ app.post(
     const {
       title,
       description,
+      is_virtual,
       location_state,
       location_city,
+      location,
       start_datetime,
       website,
       cover_photo_url,
     } = req.body;
 
-    const location = `${location_state} - ${location_city}`;
+    const isVirtualFair =
+      Boolean(is_virtual) ||
+      (typeof location === "string" && location.trim().toLowerCase() === "virtual");
 
-    if (!title || !location_state || !location_city || !start_datetime || !cover_photo_url) {
+    const finalLocation = isVirtualFair
+      ? "Virtual"
+      : `${location_state} - ${location_city}`;
+
+    if (
+      !title ||
+      !start_datetime ||
+      !cover_photo_url ||
+      (!isVirtualFair && (!location_state || !location_city))
+    ) {
       return res.status(400).json({ error: "Missing required fields" });
     }
 
@@ -3765,7 +3778,7 @@ app.post(
         VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING *
         `,
-        [title, description, location, start_datetime, website, cover_photo_url]
+        [title, description, finalLocation, start_datetime, website, cover_photo_url]
       );
 
       res.status(201).json(result.rows[0]);
@@ -3775,7 +3788,6 @@ app.post(
     }
   })
 );
-
 //----------------------------------------------
 // ✅ GET /job-fairs - Public route
 app.get("/job-fairs", async (req: Request, res: Response) => {

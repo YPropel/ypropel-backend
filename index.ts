@@ -1064,7 +1064,8 @@ async function signupHandler(req: Request, res: Response) {
       { expiresIn: "24h" }
     );
 
-    const redirectPath = accountType === "employer" ? "/CreateCompany" : "/";
+    const defaultRedirect = accountType === "employer" ? "/CreateCompany" : "/";
+    const redirectPath = resolveSafeRedirect(req.body.redirectTo, defaultRedirect);
     const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
       verifyToken
     )}&redirect=${encodeURIComponent(redirectPath)}`;

@@ -4008,20 +4008,35 @@ app.delete(
   })
 );
 
+
+
 //-----------------Jobs-------------------
+//---get jobs inside pillars
+async function resolvePillarSlugForCategory(
+  categoryName?: string | null
+): Promise<string | null> {
+  if (!categoryName || !categoryName.trim()) return null;
+  const catRes = await query(
+    `SELECT pillar_slug
+     FROM job_categories
+     WHERE LOWER(TRIM(name)) = LOWER(TRIM($1))
+     LIMIT 1`,
+    [categoryName]
+  );
+  return catRes.rows[0]?.pillar_slug ?? null;
+}
 //-----------Job positng for Admin----------
 //------------------
 //------- Get all job categories for admin page cateogey drop-down list
 app.get(
-  "/admin/job-categories",
-  authenticateToken,
-  asyncHandler(async (req: Request, res: Response) => {
-    if (!req.user?.isAdmin) return res.status(403).json({ error: "Admins only" });
-    const result = await query("SELECT id, name FROM job_categories ORDER BY name");
+  "/job-categories",
+  asyncHandler(async (_req: Request, res: Response) => {
+    const result = await query(
+      "SELECT id, name, pillar_slug FROM job_categories ORDER BY name ASC"
+    );
     res.json(result.rows);
   })
 );
-
 // Add new job category to the job category dropdown list from Admin frontend
 app.post(
   "/admin/job-categories",
@@ -5847,26 +5862,31 @@ app.put(
       });
     }
 
+    const nextCategory = category ?? jobRes.rows[0].category;
+    const nextPillarSlug = await resolvePillarSlugForCategory(nextCategory);
+
     const updated = await query(
       `UPDATE jobs
        SET title = COALESCE($1, title),
            description = COALESCE($2, description),
            category = COALESCE($3, category),
-           location = COALESCE($4, location),
-           requirements = COALESCE($5, requirements),
-           apply_url = COALESCE($6, apply_url),
-           salary = COALESCE($7, salary),
-           job_type = COALESCE($8, job_type),
-           country = COALESCE($9, country),
-           state = COALESCE($10, state),
-           city = COALESCE($11, city),
-           is_active = COALESCE($12, is_active)
-       WHERE id = $13
+           pillar_slug = COALESCE($4, pillar_slug),
+           location = COALESCE($5, location),
+           requirements = COALESCE($6, requirements),
+           apply_url = COALESCE($7, apply_url),
+           salary = COALESCE($8, salary),
+           job_type = COALESCE($9, job_type),
+           country = COALESCE($10, country),
+           state = COALESCE($11, state),
+           city = COALESCE($12, city),
+           is_active = COALESCE($13, is_active)
+       WHERE id = $14
        RETURNING *`,
       [
         title ?? null,
         description ?? null,
         category ?? null,
+        nextPillarSlug,
         location ?? null,
         requirements ?? null,
         applyUrl ?? apply_url ?? null,

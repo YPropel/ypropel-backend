@@ -4069,18 +4069,30 @@ app.post(
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
     if (!req.user?.isAdmin) return res.status(403).json({ error: "Admins only" });
-    const { name } = req.body;
-    if (!name || name.trim() === "") return res.status(400).json({ error: "Name is required" });
+    const { name, pillar_slug } = req.body;
+    if (!name || name.trim() === "") {
+      return res.status(400).json({ error: "Name is required" });
+    }
+
+    const pillarSlug =
+      typeof pillar_slug === "string" && pillar_slug.trim()
+        ? pillar_slug.trim()
+        : "general-other";
+
     try {
       const result = await query(
-        "INSERT INTO job_categories (name) VALUES ($1) RETURNING id, name",
-        [name.trim()]
+        "INSERT INTO job_categories (name, pillar_slug) VALUES ($1, $2) RETURNING id, name, pillar_slug",
+        [name.trim(), pillarSlug]
       );
       res.status(201).json(result.rows[0]);
     } catch (error: any) {
       if (error.code === "23505") {
         // unique_violation
         return res.status(409).json({ error: "Category already exists" });
+      }
+      if (error.code === "23503") {
+        // foreign_key_violation (invalid pillar_slug)
+        return res.status(400).json({ error: "Invalid pillar selected" });
       }
       throw error;
     }

@@ -4623,12 +4623,29 @@ app.get(
     return res.json(result.rows[0]);
   })
 );
-
-//--------get job categories for the fitler drop down for public 
+//------- Get all job categories for dropdown lists
 app.get(
   "/job-categories",
   asyncHandler(async (req: Request, res: Response) => {
-    const result = await query("SELECT id, name FROM job_categories ORDER BY name");
+    const pillarSlug =
+      typeof req.query.pillar_slug === "string" && req.query.pillar_slug.trim()
+        ? req.query.pillar_slug.trim()
+        : null;
+
+    const result = pillarSlug
+      ? await query(
+          `SELECT id, name, pillar_slug
+           FROM job_categories
+           WHERE pillar_slug::text = $1
+           ORDER BY name ASC`,
+          [pillarSlug]
+        )
+      : await query(
+          `SELECT id, name, pillar_slug
+           FROM job_categories
+           ORDER BY name ASC`
+        );
+
     res.json(result.rows);
   })
 );

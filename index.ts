@@ -6428,59 +6428,72 @@ app.post(
 //------route to confirm  students subscription payment done on stripe so make user premium
 // Route to confirm payment and update user status
 // Test route to create checkout session
+// 1. One-time $75 Pay-Per-Post Checkout Session
 app.post(
-  "/subscriptions/create-checkout-session",
+  "/payment/create-checkout-session",
   authenticateToken,
-  asyncHandler(async (req, res) => {
-    if (!req.user) return res.status(401).json({ error: "Unauthorized" });
+  asyncHandler(async (req: any, res: Response) => {
+    try {
+      const userId = req.user?.id || req.user?.userId;
+      const { jobData } = req.body || {};
 
-    // Fetch existing stripe_customer_id for user
-    const userResult = await query(
-      "SELECT stripe_customer_id FROM users WHERE id = $1",
-      [req.user.userId]
-    );
+      if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+      }
 
-    let stripeCustomerId = userResult.rows[0]?.stripe_customer_id;
-
-    // Create Stripe customer if not exists
-    if (!stripeCustomerId) {
-      const customer = await stripe.customers.create({
-        email: req.user.email,
-        metadata: {
-          userId: req.user.userId.toString(),
-        },
-      });
-      stripeCustomerId = customer.id;
-
-      // Save stripe_customer_id in users table
-      await query(
-        "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
-        [stripeCustomerId, req.user.userId]
+      const userResult = await pool.query(
+        "SELECT id, email, stripe_customer_id FROM users WHERE id = $1",
+        [userId]
       );
+      if (userResult.rows.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      const user = userResult.rows[0];
+      let customerId = user.stripe_customer_id;
+
+      if (!customerId) {
+        const customer = await stripe.customers.create({
+          email: user.email || undefined,
+          metadata: { userId: String(user.id) },
+        });
+        customerId = customer.id;
+        await pool.query(
+          "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
+          [customerId, user.id]
+        );
+      }
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        customer: customerId,
+        line_items: [
+          {
+            price_data: {
+              currency: "usd",
+              product_data: {
+                name: "YPropel Single Featured Job Post (30 Days)",
+                description: "One featured job posting live for 30 days",
+              },
+              unit_amount: 7500, // $75.00
+            },
+            quantity: 1,
+          },
+        ],
+        metadata: {
+          paymentType: "pay_per_post",
+          userId: String(user.id),
+          jobTitle: jobData?.title ? String(jobData.title).slice(0, 120) : "",
+        },
+        success_url: `${CLIENT_URL}/postjob?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${CLIENT_URL}/postjob?payment=cancelled`,
+      });
+
+      return res.json({ url: session.url, sessionId: session.id });
+    } catch (err: any) {
+      console.error("Error creating pay-per-post checkout session:", err);
+      return res.status(500).json({ error: "Failed to create checkout session" });
     }
-
-    // Stripe price ID from env
-    const priceId = process.env.STRIPE_MINI_COURSE_PRICE_ID!;
-    if (!priceId) {
-      return res.status(500).json({ error: "Missing Stripe price ID configuration" });
-    }
-
-    // Create checkout session
-    const session = await stripe.checkout.sessions.create({
-      mode: "subscription",
-      payment_method_types: ["card"],
-      line_items: [{ price: priceId, quantity: 1 }],
-      customer: stripeCustomerId,
-      success_url:
-        "https://www.ypropel.com/student-subscribe/confirmation?session_id={CHECKOUT_SESSION_ID}",
-      cancel_url: "https://www.ypropel.com/student-subscribe",
-      metadata: {
-        userId: req.user.userId.toString(),
-        userEmail: req.user.email,
-      },
-    });
-
-    res.json({ url: session.url });
   })
 );
 //------verify subscription for students---
@@ -6634,6 +6647,7 @@ app.post(
 );
 
 // 2. $249/month Company Pipeline & Recruiting Subscription Checkout Session
+// 2. $249/month Company Pipeline & Recruiting Subscription Checkout Session
 app.post(
   "/payment/create-subscription-checkout-session",
   authenticateToken,
@@ -6695,7 +6709,7 @@ app.post(
             userId: String(user.id),
           },
         },
-        success_url: `${CLIENT_URL}/subscription/success?session_id={CHECKOUT_SESSION_ID}`,
+        success_url: `${CLIENT_URL}/SubscriptionSuccess?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${CLIENT_URL}/subscription?cancelled=true`,
       });
 
@@ -6706,7 +6720,6 @@ app.post(
     }
   })
 );
-
 // 3. Verify & Activate Company Premium from Checkout Session (for SubscriptionSuccess.tsx)
 app.post(
   "/users/set-company-premium",

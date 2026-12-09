@@ -1310,7 +1310,7 @@ app.get(
     const result = await query(
       `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
            courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
-           is_premium, is_company_premium, subscription_id, target_roles, target_role_other
+           photo_url, is_premium, subscription_id, is_company_premium, company_subscription_id, company_subscription_status, target_roles, target_role_other
        FROM users WHERE id = $1`,
       [userId]
     );
@@ -6541,34 +6541,73 @@ app.post(
 );
 
 // Cancel Stripe subscription for students 
+// Cancel Stripe subscription (supports both student and company subscriptions)
 app.post(
   "/stripe/cancel-subscription",
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
-    const { subscriptionId } = req.body;
+    const userId = req.user?.userId;
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    let { subscriptionId, subscriptionType } = req.body || {};
 
     if (!subscriptionId) {
-      return res.status(400).json({ error: "Subscription ID is required" });
+      const userRes = await query(
+        `SELECT subscription_id, company_subscription_id, is_company_premium
+         FROM users WHERE id = $1`,
+        [userId]
+      );
+      if (userRes.rows.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+      }
+      const u = userRes.rows[0];
+      if (subscriptionType === "company" || (!subscriptionType && u.company_subscription_id)) {
+        subscriptionId = u.company_subscription_id;
+        subscriptionType = "company";
+      } else {
+        subscriptionId = u.subscription_id;
+      }
+    }
+
+    if (!subscriptionId) {
+      return res.status(400).json({ error: "No active subscription ID found for this account." });
     }
 
     try {
-      // Cancel at period end
       const canceledSubscription = await stripe.subscriptions.update(
-        subscriptionId,
+        String(subscriptionId),
         { cancel_at_period_end: true }
       );
 
-      res.json({
-        message: "Subscription cancellation scheduled",
+      if (subscriptionType === "company") {
+        await query(
+          `UPDATE users
+           SET company_subscription_status = 'canceling'
+           WHERE id = $1`,
+          [userId]
+        );
+      } else {
+        await query(
+          `UPDATE users
+           SET subscription_status = 'canceling'
+           WHERE id = $1`,
+          [userId]
+        );
+      }
+
+      return res.json({
+        success: true,
+        message: "Subscription cancellation scheduled for the end of the current billing period.",
         subscription: canceledSubscription,
       });
-    } catch (error) {
+    } catch (error: any) {
       console.error("Stripe cancellation error:", error);
-      res.status(500).json({ error: "Failed to cancel subscription" });
+      return res.status(500).json({ error: error?.message || "Failed to cancel subscription" });
     }
   })
 );
-
 //----------End of students subscription to premium routes-----
 //------------------------Stripe for employers paymment plans-------
 const CLIENT_URL =

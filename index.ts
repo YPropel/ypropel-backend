@@ -6485,8 +6485,8 @@ app.post(
           userId: String(user.id),
           jobTitle: jobData?.title ? String(jobData.title).slice(0, 120) : "",
         },
-        success_url: `${CLIENT_URL}/postjob?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${CLIENT_URL}/postjob?payment=cancelled`,
+       success_url: `https://www.ypropel.com/postjob-success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `https://www.ypropel.com/postjob?payment=cancelled`,
       });
 
       return res.json({ url: session.url, sessionId: session.id });
@@ -6634,8 +6634,8 @@ app.post(
           userId: String(user.id),
           jobTitle: jobData?.title ? String(jobData.title).slice(0, 120) : "",
         },
-        success_url: `${CLIENT_URL}/post-job?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${CLIENT_URL}/post-job?payment=cancelled`,
+       success_url: `https://www.ypropel.com/postjob-success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `https://www.ypropel.com/postjob?payment=cancelled`,
       });
 
       return res.json({ url: session.url, sessionId: session.id });
@@ -6709,8 +6709,8 @@ app.post(
             userId: String(user.id),
           },
         },
-        success_url: `${CLIENT_URL}/subscription-success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${CLIENT_URL}/subscription?cancelled=true`,
+       success_url: `https://www.ypropel.com/postjob-success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `https://www.ypropel.com/postjob?payment=cancelled`,
       });
 
       return res.json({ url: session.url, sessionId: session.id });

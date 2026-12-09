@@ -5785,7 +5785,6 @@ async function verifyPayPerPostSession(sessionId: string, userId: number) {
 
   return { valid: true as const };
 }
-
 // Post a job for the logged-in employer's company
 app.post(
   "/companies/post-job",
@@ -5867,7 +5866,10 @@ app.post(
 
     if (planType === "free" && !isCompanyPremium && !isAdmin) {
       const existingJob = await query(
-        "SELECT id FROM jobs WHERE company_id = $1 AND is_active = true AND plan_type = 'free'",
+        `SELECT id FROM jobs
+         WHERE company_id = $1
+           AND is_active = true
+           AND LOWER(COALESCE(plan_type, 'free')) = 'free'`,
         [company_id]
       );
       if (existingJob.rows.length > 0) {

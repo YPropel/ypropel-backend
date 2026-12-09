@@ -6562,75 +6562,80 @@ const CLIENT_URL =
   "https://www.ypropel.com";
 
 // 1. One-time $75 Pay-Per-Post Checkout Session
-app.post("/payment/create-checkout-session", authenticateToken, async (req: any, res) => {
-  try {
-    const userId = req.user?.id || req.user?.userId;
-    const { jobData } = req.body || {};
+// 1. One-time $75 Pay-Per-Post Checkout Session
+app.post(
+  "/payment/create-checkout-session",
+  authenticateToken,
+  asyncHandler(async (req: any, res: Response) => {
+    try {
+      const userId = req.user?.id || req.user?.userId;
+      const { jobData } = req.body || {};
 
-    if (!userId) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
+      if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+      }
 
-    const userResult = await pool.query(
-      "SELECT id, email, stripe_customer_id FROM users WHERE id = $1",
-      [userId]
-    );
-    if (userResult.rows.length === 0) {
-      return res.status(404).json({ error: "User not found" });
-    }
-
-    const user = userResult.rows[0];
-    let customerId = user.stripe_customer_id;
-
-    if (!customerId) {
-      const customer = await stripe.customers.create({
-        email: user.email || undefined,
-        metadata: { userId: String(user.id) },
-      });
-      customerId = customer.id;
-      await pool.query(
-        "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
-        [customerId, user.id]
+      const userResult = await pool.query(
+        "SELECT id, email, stripe_customer_id FROM users WHERE id = $1",
+        [userId]
       );
-    }
+      if (userResult.rows.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+      }
 
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-      customer: customerId,
-      line_items: [
-        {
-          price_data: {
-            currency: "usd",
-            product_data: {
-              name: "YPropel Single Featured Job Post (30 Days)",
-              description: "One featured job posting live for 30 days",
+      const user = userResult.rows[0];
+      let customerId = user.stripe_customer_id;
+
+      if (!customerId) {
+        const customer = await stripe.customers.create({
+          email: user.email || undefined,
+          metadata: { userId: String(user.id) },
+        });
+        customerId = customer.id;
+        await pool.query(
+          "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
+          [customerId, user.id]
+        );
+      }
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+        customer: customerId,
+        line_items: [
+          {
+            price_data: {
+              currency: "usd",
+              product_data: {
+                name: "YPropel Single Featured Job Post (30 Days)",
+                description: "One featured job posting live for 30 days",
+              },
+              unit_amount: 7500, // $75.00
             },
-            unit_amount: 7500, // $75.00
+            quantity: 1,
           },
-          quantity: 1,
+        ],
+        metadata: {
+          paymentType: "pay_per_post",
+          userId: String(user.id),
+          jobTitle: jobData?.title ? String(jobData.title).slice(0, 120) : "",
         },
-      ],
-      metadata: {
-        paymentType: "pay_per_post",
-        userId: String(user.id),
-        jobTitle: jobData?.title ? String(jobData.title).slice(0, 120) : "",
-      },
-      success_url: `${CLIENT_URL}/post-job?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${CLIENT_URL}/post-job?payment=cancelled`,
-    });
+        success_url: `${CLIENT_URL}/post-job?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${CLIENT_URL}/post-job?payment=cancelled`,
+      });
 
-    return res.json({ url: session.url, sessionId: session.id });
-  } catch (err: any) {
-    console.error("Error creating pay-per-post checkout session:", err);
-    return res.status(500).json({ error: "Failed to create checkout session" });
-  }
-});
+      return res.json({ url: session.url, sessionId: session.id });
+    } catch (err: any) {
+      console.error("Error creating pay-per-post checkout session:", err);
+      return res.status(500).json({ error: "Failed to create checkout session" });
+    }
+  })
+);
 
 // 2. $249/month Company Pipeline & Recruiting Subscription Checkout Session
 app.post(
   "/payment/create-subscription-checkout-session",
   authenticateToken,
-  async (req: any, res) => {
+  asyncHandler(async (req: any, res: Response) => {
     try {
       const userId = req.user?.id || req.user?.userId;
       if (!userId) {
@@ -6697,67 +6702,71 @@ app.post(
       console.error("Error creating company subscription checkout session:", err);
       return res.status(500).json({ error: "Failed to create subscription session" });
     }
-  }
+  })
 );
 
 // 3. Verify & Activate Company Premium from Checkout Session (for SubscriptionSuccess.tsx)
-app.post("/users/set-company-premium", authenticateToken, async (req: any, res) => {
-  try {
-    const userId = req.user?.id || req.user?.userId;
-    const { sessionId } = req.body || {};
+app.post(
+  "/users/set-company-premium",
+  authenticateToken,
+  asyncHandler(async (req: any, res: Response) => {
+    try {
+      const userId = req.user?.id || req.user?.userId;
+      const { sessionId } = req.body || {};
 
-    if (!userId) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-
-    if (sessionId) {
-      const session = await stripe.checkout.sessions.retrieve(String(sessionId), {
-        expand: ["subscription"],
-      });
-
-      const sub =
-        typeof session.subscription === "string"
-          ? await stripe.subscriptions.retrieve(session.subscription)
-          : session.subscription;
-
-      const isActive =
-        session.payment_status === "paid" ||
-        sub?.status === "active" ||
-        sub?.status === "trialing";
-
-      if (!isActive) {
-        return res.status(400).json({ error: "Subscription is not active yet" });
+      if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
       }
 
-      await pool.query(
-        `UPDATE users
-         SET is_company_premium = true,
-             company_subscription_id = COALESCE($1, company_subscription_id),
-             company_subscription_status = COALESCE($2, 'active')
-         WHERE id = $3`,
-        [sub?.id || null, sub?.status || "active", userId]
-      );
-    } else {
-      const existing = await pool.query(
-        "SELECT company_subscription_status FROM users WHERE id = $1",
-        [userId]
-      );
-      const status = existing.rows[0]?.company_subscription_status;
-      if (status !== "active" && status !== "trialing") {
-        return res.status(403).json({ error: "No active company subscription found" });
-      }
-      await pool.query(
-        "UPDATE users SET is_company_premium = true WHERE id = $1",
-        [userId]
-      );
-    }
+      if (sessionId) {
+        const session = await stripe.checkout.sessions.retrieve(String(sessionId), {
+          expand: ["subscription"],
+        });
 
-    return res.json({ is_company_premium: true });
-  } catch (err: any) {
-    console.error("Error setting company premium:", err);
-    return res.status(500).json({ error: "Failed to verify company subscription" });
-  }
-});
+        const sub =
+          typeof session.subscription === "string"
+            ? await stripe.subscriptions.retrieve(session.subscription)
+            : session.subscription;
+
+        const isActive =
+          session.payment_status === "paid" ||
+          sub?.status === "active" ||
+          sub?.status === "trialing";
+
+        if (!isActive) {
+          return res.status(400).json({ error: "Subscription is not active yet" });
+        }
+
+        await pool.query(
+          `UPDATE users
+           SET is_company_premium = true,
+               company_subscription_id = COALESCE($1, company_subscription_id),
+               company_subscription_status = COALESCE($2, 'active')
+           WHERE id = $3`,
+          [sub?.id || null, sub?.status || "active", userId]
+        );
+      } else {
+        const existing = await pool.query(
+          "SELECT company_subscription_status FROM users WHERE id = $1",
+          [userId]
+        );
+        const status = existing.rows[0]?.company_subscription_status;
+        if (status !== "active" && status !== "trialing") {
+          return res.status(403).json({ error: "No active company subscription found" });
+        }
+        await pool.query(
+          "UPDATE users SET is_company_premium = true WHERE id = $1",
+          [userId]
+        );
+      }
+
+      return res.json({ is_company_premium: true });
+    } catch (err: any) {
+      console.error("Error setting company premium:", err);
+      return res.status(500).json({ error: "Failed to verify company subscription" });
+    }
+  })
+);
 //--------------------------------------------------------
 //_____Webhook for stripe to capture subscriptions and cancelations
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET!;

@@ -5734,6 +5734,59 @@ app.get(
 );
 
 // Post a job for the logged-in employer's company
+// Helper: verify one-time $75 Stripe Checkout session before publishing pay_per_post
+async function verifyPayPerPostSession(sessionId: string, userId: number) {
+  if (!sessionId) {
+    return {
+      valid: false as const,
+      status: 400,
+      error: "Missing Stripe checkout session ID for pay-per-post.",
+    };
+  }
+
+  // Prevent replay/reuse of an already-redeemed checkout session
+  const existingSessionPost = await query(
+    "SELECT id FROM jobs WHERE stripe_session_id = $1 LIMIT 1",
+    [sessionId]
+  );
+  if (existingSessionPost.rows.length > 0) {
+    return {
+      valid: false as const,
+      status: 400,
+      error: "This payment session has already been used for a job post.",
+    };
+  }
+
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+  if (session.payment_status !== "paid") {
+    return {
+      valid: false as const,
+      status: 402,
+      error: "Payment has not been completed for this session.",
+    };
+  }
+
+  if (session.amount_total !== null && session.amount_total < 7500) {
+    return {
+      valid: false as const,
+      status: 402,
+      error: "Invalid payment amount for Single Post ($75).",
+    };
+  }
+
+  if (session.metadata?.userId && String(session.metadata.userId) !== String(userId)) {
+    return {
+      valid: false as const,
+      status: 403,
+      error: "This payment session belongs to a different account.",
+    };
+  }
+
+  return { valid: true as const };
+}
+
+// Post a job for the logged-in employer's company
 app.post(
   "/companies/post-job",
   authenticateToken,
@@ -5763,6 +5816,7 @@ app.post(
       state,
       city,
       planType,
+      sessionId,
     } = req.body;
 
     if (
@@ -5809,17 +5863,32 @@ app.post(
     );
     const isCompanyPremium = userResult.rows[0]?.is_company_premium ?? false;
 
-    if (planType === "free" && !isCompanyPremium) {
+    let verifiedSessionId: string | null = null;
+
+    if (planType === "free" && !isCompanyPremium && !isAdmin) {
       const existingJob = await query(
         "SELECT id FROM jobs WHERE company_id = $1 AND is_active = true AND plan_type = 'free'",
         [company_id]
       );
       if (existingJob.rows.length > 0) {
         return res.status(400).json({
+          code: "FREE_JOB_LIMIT_REACHED",
           error:
             "You can have only one active free job post under the free plan. Delete current post or switch to paid plan.",
         });
       }
+    } else if (planType === "pay_per_post" && !isAdmin) {
+      const check = await verifyPayPerPostSession(String(sessionId || "").trim(), Number(userId));
+      if (!check.valid) {
+        return res.status(check.status).json({ error: check.error });
+      }
+      verifiedSessionId = String(sessionId).trim();
+    } else if (planType === "subscription" && !isCompanyPremium && !isAdmin) {
+      return res.status(403).json({
+        code: "COMPANY_SUBSCRIPTION_REQUIRED",
+        error:
+          "An active Pipeline & Recruiting Plan ($249/mo) is required to publish subscription job posts.",
+      });
     }
 
     let expiresAt: Date | null = null;
@@ -5836,8 +5905,8 @@ app.post(
     try {
       const result = await query(
         `INSERT INTO jobs
-          (title, description, category, company_id, company, location, requirements, apply_url, salary, job_type, country, state, city, expires_at, is_active, plan_type)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, true, $15)
+          (title, description, category, company_id, company, location, requirements, apply_url, salary, job_type, country, state, city, expires_at, is_active, plan_type, stripe_session_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, true, $15, $16)
          RETURNING *`,
         [
           title,
@@ -5855,6 +5924,7 @@ app.post(
           city,
           expiresAt,
           planType,
+          verifiedSessionId,
         ]
       );
 
@@ -6091,6 +6161,9 @@ app.get(
 );
 
 // 2) Add a pipeline candidate to the employer's pillar pool
+const FREE_POOL_CANDIDATE_LIMIT = 4;
+
+// 2) Add a pipeline candidate to the employer's pillar pool
 app.post(
   "/company-pools/add",
   authenticateToken,
@@ -6098,6 +6171,10 @@ app.post(
     await ensureCompanyPoolTable();
     const userId = Number(req.user?.userId);
     if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    if (!req.user?.isAdmin && req.user?.accountType !== "employer") {
+      return res.status(403).json({ error: "Only employer accounts can manage talent pools." });
+    }
 
     const candidateUserId = Number(req.body?.candidateId);
     const pillar = String(req.body?.pillar || "software-engineering").trim();
@@ -6115,19 +6192,70 @@ app.post(
       });
     }
 
+    // Verify candidate exists and opted into the talent pipeline
+    const candidateRes = await query(
+      "SELECT id, pipeline_opt_in FROM users WHERE id = $1",
+      [candidateUserId]
+    );
+    if (candidateRes.rows.length === 0) {
+      return res.status(404).json({ error: "Candidate not found." });
+    }
+    if (!candidateRes.rows[0].pipeline_opt_in) {
+      return res.status(400).json({ error: "Candidate has not opted into talent pipelines." });
+    }
+
+    // Check employer's subscription status
+    const userRes = await query(
+      "SELECT is_company_premium FROM users WHERE id = $1",
+      [userId]
+    );
+    const isCompanyPremium = userRes.rows[0]?.is_company_premium ?? false;
+
+    // Check if candidate is already in this pillar pool (updates don't consume a new slot)
+    const existingRes = await query(
+      `SELECT id FROM company_pool_candidates
+       WHERE company_id = $1 AND candidate_user_id = $2 AND pillar = $3`,
+      [company.id, candidateUserId, pillar]
+    );
+
+    const countRes = await query(
+      `SELECT COUNT(*)::int AS count FROM company_pool_candidates
+       WHERE company_id = $1 AND pillar = $2`,
+      [company.id, pillar]
+    );
+    const currentCount: number = countRes.rows[0]?.count ?? 0;
+
+    if (existingRes.rows.length === 0 && !isCompanyPremium && !req.user?.isAdmin) {
+      if (currentCount >= FREE_POOL_CANDIDATE_LIMIT) {
+        return res.status(403).json({
+          code: "POOL_LIMIT_REACHED",
+          error: `Free and Single Post plans include up to ${FREE_POOL_CANDIDATE_LIMIT} candidates per pool. Upgrade to the Pipeline & Recruiting Plan ($249/mo) for unlimited candidates.`,
+          limit: FREE_POOL_CANDIDATE_LIMIT,
+          currentCount,
+        });
+      }
+    }
+
     const upsertRes = await query(
       `INSERT INTO company_pool_candidates
         (company_id, candidate_user_id, pillar, stage, notes, added_by, created_at, updated_at)
        VALUES ($1, $2, $3, 'New', $4, $5, NOW(), NOW())
        ON CONFLICT (company_id, candidate_user_id, pillar)
-       DO UPDATE SET updated_at = NOW()
+       DO UPDATE SET
+         notes = CASE WHEN EXCLUDED.notes <> '' THEN EXCLUDED.notes ELSE company_pool_candidates.notes END,
+         updated_at = NOW()
        RETURNING *`,
       [company.id, candidateUserId, pillar, initialNotes, userId]
     );
 
+    const newCount = existingRes.rows.length === 0 ? currentCount + 1 : currentCount;
+
     return res.status(201).json({
       company,
       entry: upsertRes.rows[0],
+      isCompanyPremium,
+      limit: isCompanyPremium ? null : FREE_POOL_CANDIDATE_LIMIT,
+      currentCount: newCount,
     });
   })
 );
@@ -6427,6 +6555,209 @@ app.post(
 );
 
 //----------End of students subscription to premium routes-----
+//------------------------Stripe for employers paymment plans-------
+const CLIENT_URL =
+  process.env.FRONTEND_URL ||
+  process.env.REACT_APP_FRONTEND_URL ||
+  "https://www.ypropel.com";
+
+// 1. One-time $75 Pay-Per-Post Checkout Session
+app.post("/payment/create-checkout-session", authenticateToken, async (req: any, res) => {
+  try {
+    const userId = req.user?.id || req.user?.userId;
+    const { jobData } = req.body || {};
+
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    const userResult = await pool.query(
+      "SELECT id, email, stripe_customer_id FROM users WHERE id = $1",
+      [userId]
+    );
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    const user = userResult.rows[0];
+    let customerId = user.stripe_customer_id;
+
+    if (!customerId) {
+      const customer = await stripe.customers.create({
+        email: user.email || undefined,
+        metadata: { userId: String(user.id) },
+      });
+      customerId = customer.id;
+      await pool.query(
+        "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
+        [customerId, user.id]
+      );
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      customer: customerId,
+      line_items: [
+        {
+          price_data: {
+            currency: "usd",
+            product_data: {
+              name: "YPropel Single Featured Job Post (30 Days)",
+              description: "One featured job posting live for 30 days",
+            },
+            unit_amount: 7500, // $75.00
+          },
+          quantity: 1,
+        },
+      ],
+      metadata: {
+        paymentType: "pay_per_post",
+        userId: String(user.id),
+        jobTitle: jobData?.title ? String(jobData.title).slice(0, 120) : "",
+      },
+      success_url: `${CLIENT_URL}/post-job?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/post-job?payment=cancelled`,
+    });
+
+    return res.json({ url: session.url, sessionId: session.id });
+  } catch (err: any) {
+    console.error("Error creating pay-per-post checkout session:", err);
+    return res.status(500).json({ error: "Failed to create checkout session" });
+  }
+});
+
+// 2. $249/month Company Pipeline & Recruiting Subscription Checkout Session
+app.post(
+  "/payment/create-subscription-checkout-session",
+  authenticateToken,
+  async (req: any, res) => {
+    try {
+      const userId = req.user?.id || req.user?.userId;
+      if (!userId) {
+        return res.status(401).json({ error: "Unauthorized" });
+      }
+
+      const userResult = await pool.query(
+        "SELECT id, email, stripe_customer_id FROM users WHERE id = $1",
+        [userId]
+      );
+      if (userResult.rows.length === 0) {
+        return res.status(404).json({ error: "User not found" });
+      }
+
+      const user = userResult.rows[0];
+      let customerId = user.stripe_customer_id;
+
+      if (!customerId) {
+        const customer = await stripe.customers.create({
+          email: user.email || undefined,
+          metadata: { userId: String(user.id) },
+        });
+        customerId = customer.id;
+        await pool.query(
+          "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
+          [customerId, user.id]
+        );
+      }
+
+      const session = await stripe.checkout.sessions.create({
+        mode: "subscription",
+        customer: customerId,
+        line_items: [
+          {
+            price_data: {
+              currency: "usd",
+              product_data: {
+                name: "YPropel Pipeline & Recruiting Plan ($249/mo)",
+                description:
+                  "Unlimited active job posts + unlimited candidate pool capacity & pipeline outreach",
+              },
+              unit_amount: 24900, // $249.00/month
+              recurring: { interval: "month" },
+            },
+            quantity: 1,
+          },
+        ],
+        metadata: {
+          subscriptionType: "company",
+          userId: String(user.id),
+        },
+        subscription_data: {
+          metadata: {
+            subscriptionType: "company",
+            userId: String(user.id),
+          },
+        },
+        success_url: `${CLIENT_URL}/subscription/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${CLIENT_URL}/subscription?cancelled=true`,
+      });
+
+      return res.json({ url: session.url, sessionId: session.id });
+    } catch (err: any) {
+      console.error("Error creating company subscription checkout session:", err);
+      return res.status(500).json({ error: "Failed to create subscription session" });
+    }
+  }
+);
+
+// 3. Verify & Activate Company Premium from Checkout Session (for SubscriptionSuccess.tsx)
+app.post("/users/set-company-premium", authenticateToken, async (req: any, res) => {
+  try {
+    const userId = req.user?.id || req.user?.userId;
+    const { sessionId } = req.body || {};
+
+    if (!userId) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    if (sessionId) {
+      const session = await stripe.checkout.sessions.retrieve(String(sessionId), {
+        expand: ["subscription"],
+      });
+
+      const sub =
+        typeof session.subscription === "string"
+          ? await stripe.subscriptions.retrieve(session.subscription)
+          : session.subscription;
+
+      const isActive =
+        session.payment_status === "paid" ||
+        sub?.status === "active" ||
+        sub?.status === "trialing";
+
+      if (!isActive) {
+        return res.status(400).json({ error: "Subscription is not active yet" });
+      }
+
+      await pool.query(
+        `UPDATE users
+         SET is_company_premium = true,
+             company_subscription_id = COALESCE($1, company_subscription_id),
+             company_subscription_status = COALESCE($2, 'active')
+         WHERE id = $3`,
+        [sub?.id || null, sub?.status || "active", userId]
+      );
+    } else {
+      const existing = await pool.query(
+        "SELECT company_subscription_status FROM users WHERE id = $1",
+        [userId]
+      );
+      const status = existing.rows[0]?.company_subscription_status;
+      if (status !== "active" && status !== "trialing") {
+        return res.status(403).json({ error: "No active company subscription found" });
+      }
+      await pool.query(
+        "UPDATE users SET is_company_premium = true WHERE id = $1",
+        [userId]
+      );
+    }
+
+    return res.json({ is_company_premium: true });
+  } catch (err: any) {
+    console.error("Error setting company premium:", err);
+    return res.status(500).json({ error: "Failed to verify company subscription" });
+  }
+});
 //--------------------------------------------------------
 //_____Webhook for stripe to capture subscriptions and cancelations
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET!;

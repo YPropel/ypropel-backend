@@ -6416,8 +6416,8 @@ app.post(
           quantity: 1,
         },
       ],
-      success_url: "https://www.ypropel.com/student-checkout-success?session_id={CHECKOUT_SESSION_ID}",
-      cancel_url: "https://www.ypropel.com/student-subscription-cancel",
+      success_url: `https://www.ypropel.com/postjob-success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `https://www.ypropel.com/postjob?payment=cancelled`,
     });
 
     res.json({ url: session.url });
@@ -6709,7 +6709,7 @@ app.post(
             userId: String(user.id),
           },
         },
-        success_url: `${CLIENT_URL}/SubscriptionSuccess?session_id={CHECKOUT_SESSION_ID}`,
+        success_url: `${CLIENT_URL}/subscription-success?session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${CLIENT_URL}/subscription?cancelled=true`,
       });
 

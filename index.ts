@@ -6542,6 +6542,82 @@ app.post(
 
 // Cancel Stripe subscription for students 
 // Cancel Stripe subscription (supports both student and company subscriptions)
+async function cancelUserSubscription(userId: number, requestedType?: string) {
+  const userRes = await query(
+    `SELECT subscription_id, company_subscription_id, is_company_premium
+     FROM users WHERE id = $1`,
+    [userId]
+  );
+
+  if (userRes.rows.length === 0) {
+    return { status: 404, body: { error: "User not found" } };
+  }
+
+  const u = userRes.rows[0];
+  let subscriptionId = u.company_subscription_id || u.subscription_id;
+  let subscriptionType = requestedType;
+
+  if (!subscriptionType) {
+    subscriptionType = u.company_subscription_id ? "company" : "student";
+  }
+
+  if (!subscriptionId) {
+    return {
+      status: 400,
+      body: { error: "No active subscription ID found for this account." },
+    };
+  }
+
+  const canceledSubscription = await stripe.subscriptions.update(
+    String(subscriptionId),
+    { cancel_at_period_end: true }
+  );
+
+  if (subscriptionType === "company") {
+    await query(
+      `UPDATE users
+       SET company_subscription_status = 'canceling',
+           is_company_premium = FALSE
+       WHERE id = $1`,
+      [userId]
+    );
+  } else {
+    await query(
+      `UPDATE users
+       SET subscription_status = 'canceling',
+           is_premium = FALSE
+       WHERE id = $1`,
+      [userId]
+    );
+  }
+
+  return {
+    status: 200,
+    body: {
+      success: true,
+      message: "Subscription canceled successfully.",
+      subscription: canceledSubscription,
+    },
+  };
+}
+
+app.post(
+  "/payment/cancel-subscription",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user?.userId;
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+    try {
+      const result = await cancelUserSubscription(userId, "company");
+      return res.status(result.status).json(result.body);
+    } catch (error: any) {
+      console.error("Stripe cancellation error:", error);
+      return res.status(500).json({ error: error?.message || "Failed to cancel subscription" });
+    }
+  })
+);
+//-------------------
 app.post(
   "/stripe/cancel-subscription",
   authenticateToken,

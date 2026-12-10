@@ -1385,7 +1385,6 @@ app.post(
 
 // -------- Protected route to get current user's profile ---------
 
-
 app.get(
   "/users/me",
   authenticateToken,
@@ -1395,7 +1394,7 @@ app.get(
 
     const result = await query(
       `SELECT id, name, email, account_type, is_admin, title, university, graduation_year, major, experience_level, skills, company,
-           courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
+           courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url, resume_url,
            is_premium, subscription_id, is_company_premium, company_subscription_id, company_subscription_status, target_roles, target_role_other
        FROM users WHERE id = $1`,
       [userId]
@@ -1408,10 +1407,10 @@ app.get(
     res.json({
       ...result.rows[0],
       account_type: result.rows[0].account_type || "member",
+      resume_url: result.rows[0].resume_url || null,
     });
   })
 );
-
 // -------- Protected route to get all users ---------
 // -------- Protected route to get all users ---------
 app.get(
@@ -5902,15 +5901,17 @@ app.post(
       !description ||
       !category ||
       !jobType ||
-      !applyUrl ||
       !location ||
       !country ||
       !state ||
       !city ||
       !planType
-    ) {
+    )
+    {
       return res.status(400).json({ error: "All required fields must be filled." });
     }
+    
+   
 
     const ALLOWED_PLANS = ["free", "pay_per_post", "subscription"];
     if (!ALLOWED_PLANS.includes(planType)) {
@@ -6017,7 +6018,7 @@ app.post(
           companyName,
           location,
           requirements,
-          applyUrl,
+         applyUrl && String(applyUrl).trim() !== "" ? String(applyUrl).trim() : null,
           salary,
           jobType,
           country,
@@ -6038,6 +6039,111 @@ app.post(
       console.error("Error creating job:", error);
       res.status(500).json({ error: "Internal Server Error" });
     }
+  })
+);
+// Member 1-click Easy Apply when job has no external apply_url
+app.post(
+  "/jobs/:id/apply",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user?.userId;
+    const jobId = parseInt(req.params.id, 10);
+    const { resumeUrl, note } = req.body || {};
+
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    if (isNaN(jobId)) return res.status(400).json({ error: "Invalid job id" });
+
+    // 1. Verify job exists and is active
+    const jobRes = await query(
+      "SELECT id, company_id, title, is_active FROM jobs WHERE id = $1",
+      [jobId]
+    );
+    if (jobRes.rows.length === 0 || !jobRes.rows[0].is_active) {
+      return res.status(404).json({ error: "Job not found or no longer active" });
+    }
+    const job = jobRes.rows[0];
+
+    // 2. Resolve resume: use passed resumeUrl OR user's saved resume_url
+    const userRes = await query(
+      "SELECT resume_url FROM users WHERE id = $1",
+      [userId]
+    );
+    const finalResumeUrl =
+      (typeof resumeUrl === "string" && resumeUrl.trim()) ||
+      userRes.rows[0]?.resume_url ||
+      null;
+
+    if (!finalResumeUrl) {
+      return res.status(400).json({
+        code: "RESUME_REQUIRED",
+        error: "Please upload a resume before submitting your application.",
+      });
+    }
+
+    // 3. Save application (linked directly to job_id, user_id, and company_id)
+    const appRes = await query(
+      `INSERT INTO job_applications (job_id, user_id, company_id, resume_url, note, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'Applied', NOW())
+       ON CONFLICT (job_id, user_id)
+       DO UPDATE SET
+         resume_url = EXCLUDED.resume_url,
+         note = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE job_applications.note END
+       RETURNING *`,
+      [jobId, userId, job.company_id || null, finalResumeUrl, String(note || "").trim()]
+    );
+
+    return res.status(201).json({
+      success: true,
+      application: appRes.rows[0],
+    });
+  })
+);
+
+// Employer/Admin: View applicants for a company's jobs
+app.get(
+  "/companies/:companyId/applications",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user?.userId;
+    const isAdmin = req.user?.isAdmin;
+    const companyId = parseInt(req.params.companyId, 10);
+
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    if (isNaN(companyId)) return res.status(400).json({ error: "Invalid company ID" });
+
+    const ownerRes = await query("SELECT user_id FROM companies WHERE id = $1", [companyId]);
+    if (ownerRes.rows.length === 0) {
+      return res.status(404).json({ error: "Company not found" });
+    }
+    if (!isAdmin && Number(ownerRes.rows[0].user_id) !== Number(userId)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const appsRes = await query(
+      `SELECT
+         ja.id,
+         ja.job_id,
+         j.title AS job_title,
+         ja.user_id,
+         u.name AS candidate_name,
+         u.email AS candidate_email,
+         u.university,
+         u.major,
+         u.graduation_year,
+         u.photo_url,
+         ja.resume_url,
+         ja.note,
+         ja.status,
+         ja.created_at
+       FROM job_applications ja
+       JOIN jobs j ON j.id = ja.job_id
+       JOIN users u ON u.id = ja.user_id
+       WHERE ja.company_id = $1
+       ORDER BY ja.created_at DESC`,
+      [companyId]
+    );
+
+    return res.json(appsRes.rows);
   })
 );
 

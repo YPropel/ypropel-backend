@@ -967,6 +967,87 @@ function escapeHtml(value: string): string {
 const defaultProfilePhotos = [
   "https://res.cloudinary.com/denggbgma/image/upload/v<version>/ypropel-users/default-profile1.png",
 ];
+
+const signupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 5, // max 5 sign-up attempts per IP per 15 minutes
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many sign-up attempts from this IP. Please try again later." },
+});
+
+function looksLikeRandomMash(value: string): boolean {
+  const cleaned = value.replace(/[^a-zA-Z]/g, "");
+  if (cleaned.length < 4) return false;
+
+  const lower = cleaned.toLowerCase();
+
+  // 1) Treat 'y' as a consonant when checking consonant clusters (catches "Dlmidzyjw", "Ibkrymsr", "Yrvyoz")
+  if (/[bcdfghjklmnpqrstvwxyz]{4,}/.test(lower)) return true;
+
+  // 2) No standard vowel (a, e, i, o, u) in words of 5+ letters (catches "Etkmw", "Pkjxy", "Jllpv")
+  if (cleaned.length >= 5 && !/[aeiou]/.test(lower)) return true;
+
+  // 3) Rare/unnatural bigrams in English/international names (catches "aefvzvssz", "Ykakv", "Sexzdbvi", "Qnq...")
+  if (/(zv|vz|qx|xq|jq|qj|zx|xz|kv$|jw$|kmw|yjw|vv|zz|kk|yy|iiy)/.test(lower)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isSuspiciousEmail(email: string): boolean {
+  const [localPart = "", domain = ""] = email.trim().toLowerCase().split("@");
+  // Bots frequently use Gmail dot-tricks like "tr.ev.o.r..cha.dwi.c.k95@gmail.com"
+  if (domain === "gmail.com" || domain === "googlemail.com") {
+    const dotCount = (localPart.match(/\./g) || []).length;
+    if (dotCount >= 3 || localPart.includes("..")) return true;
+  }
+  return false;
+}
+//------ prevent spams and bots with gebrish names to sign up---------
+function isBotSignupAttempt(req: Request, name: string, email: string): string | null {
+  const { website, honeypot, company_website, formLoadedAt, elapsedMs } = req.body || {};
+
+  // 1) Honeypot fields (should always be empty for real users)
+  if (
+    (typeof website === "string" && website.trim() !== "") ||
+    (typeof honeypot === "string" && honeypot.trim() !== "") ||
+    (typeof company_website === "string" && company_website.trim() !== "")
+  ) {
+    return "Bot detected (honeypot triggered)";
+  }
+
+  // 2) Submission speed check (supports either elapsedMs or formLoadedAt timestamp)
+  let measuredElapsedMs: number | null = null;
+  if (typeof elapsedMs === "number" && Number.isFinite(elapsedMs)) {
+    measuredElapsedMs = elapsedMs;
+  } else if (typeof formLoadedAt === "number" && Number.isFinite(formLoadedAt)) {
+    measuredElapsedMs = Date.now() - formLoadedAt;
+  }
+
+  if (measuredElapsedMs !== null && measuredElapsedMs < 2000) {
+    return "Please take a moment before submitting your registration.";
+  }
+
+  // 3) Suspicious email check (e.g., Gmail dot-trick spam)
+  if (isSuspiciousEmail(email)) {
+    return "Please enter a valid email address without extra dots.";
+  }
+
+  // 4) Random-character name check (matches spam names like "Yeoflu Ibkrymsr")
+  const nameParts = name
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (nameParts.some((part) => looksLikeRandomMash(part))) {
+    return "Please enter your real name rather than random characters.";
+  }
+
+  return null;
+}
+//--------------------------------------------------------
 async function signupHandler(req: Request, res: Response) {
   const {
     name,
@@ -988,11 +1069,16 @@ async function signupHandler(req: Request, res: Response) {
     accountType = "member", // "member" | "employer"
   } = req.body;
 
-  if (!name || !email || !password || typeof email !== "string") {
+  if (!name || !email || !password || typeof email !== "string" || typeof name !== "string") {
     return res.status(400).json({ error: "Name, email, and password are required" });
   }
 
   const normalizedEmail = email.trim().toLowerCase();
+
+  const botReason = isBotSignupAttempt(req, name, normalizedEmail);
+  if (botReason) {
+    return res.status(400).json({ error: botReason });
+  }
 
   if (String(password).length < 7) {
     return res.status(400).json({ error: "Password must be at least 7 characters" });
@@ -1182,7 +1268,7 @@ async function signinHandler(req: Request, res: Response) {
 }
 
 // --- Register signup, signin, and email verification routes
-app.post("/auth/signup", asyncHandler(signupHandler));
+app.post("/auth/signup", signupLimiter, asyncHandler(signupHandler));
 app.post("/auth/signin", asyncHandler(signinHandler));
 
 app.get(
@@ -6429,8 +6515,8 @@ app.post(
 // Route to confirm payment and update user status
 // Test route to create checkout session
 // 1. One-time $75 Pay-Per-Post Checkout Session
-app.post(
-  "/payment/create-checkout-session",
+/* --app.post( 
+  "/payment/create-checkout-session", 
   authenticateToken,
   asyncHandler(async (req: any, res: Response) => {
     try {
@@ -6495,7 +6581,7 @@ app.post(
       return res.status(500).json({ error: "Failed to create checkout session" });
     }
   })
-);
+); */
 //------verify subscription for students---
 app.get(
   "/subscriptions/verify-session",

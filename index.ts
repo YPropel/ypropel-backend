@@ -98,6 +98,30 @@ const app = express();
 
 app.use(cors(corsOptions));
 //app.use(express.json());
+const BLOCKED_SCRAPER_UAS = [
+  "ahrefsbot",
+  "semrushbot",
+  "mj12bot",
+  "dotbot",
+  "bytespider",
+  "gptbot",
+  "claudebot",
+  "perplexitybot",
+  "ccbot",
+  "petalbot",
+  "python-requests",
+  "scrapy",
+  "go-http-client",
+];
+
+app.use((req: express.Request, res: express.Response, next: express.NextFunction) => {
+  const ua = String(req.headers["user-agent"] || "").toLowerCase();
+  if (ua && BLOCKED_SCRAPER_UAS.some((sig) => ua.includes(sig))) {
+    res.status(403).send("Forbidden");
+    return;
+  }
+  next();
+});
 
 app.use((req, res, next) => {
  const fullUrl = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
@@ -109,6 +133,7 @@ app.use((req, res, next) => {
   }
   
 });
+
 //=====================================================================
 //------------------ Job Digest Email notifications cron ---------------
 //------- send job digest email triggered automatically - Cron job on render
@@ -5030,6 +5055,40 @@ app.get(
     res.json({ newMembersCount: result.rows[0]?.count ?? 0 });
   })
 );
+// Common bot / scraper user-agent patterns (case-insensitive)
+const BOT_UA_PATTERNS = [
+  "%bot%",
+  "%crawl%",
+  "%spider%",
+  "%slurp%",
+  "%headless%",
+  "%lighthouse%",
+  "%pagespeed%",
+  "%ahrefs%",
+  "%semrush%",
+  "%mj12%",
+  "%dotbot%",
+  "%bytespider%",
+  "%gptbot%",
+  "%claudebot%",
+  "%perplexitybot%",
+  "%ccbot%",
+  "%petalbot%",
+  "%python-requests%",
+  "%aiohttp%",
+  "%curl/%",
+  "%wget/%",
+  "%go-http-client%",
+  "%axios%",
+  "%node-fetch%",
+  "%undici%",
+  "%scrapy%",
+  "%phantomjs%",
+  "%selenium%",
+  "%playwright%",
+  "%puppeteer%",
+];
+
 app.get(
   "/reports/visitors",
   authenticateToken,
@@ -5038,20 +5097,34 @@ app.get(
       return res.status(403).json({ error: "Access denied. Admins only." });
     }
 
-    const { from, to, mode } = resolveReportRange(req.query as Record<string, unknown>);
+    const { from, to, mode } = resolveReportRange(
+      req.query as Record<string, unknown>
+    );
+    const includeBots = req.query.includeBots === "true";
     const topLimit = Math.min(
       Math.max(parseInt(String(req.query.topLimit || "100"), 10) || 100, 1),
       250
     );
 
-    // Exclude visits by admin email(s) (and any user flagged is_admin = true if column exists, matched by email/id)
-    const adminFilter = `
-      (
-        v.user_id IS NULL
-        OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[])
-      )
-    `;
-    const baseParams = [from, to, ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase())];
+    const excludedEmails = ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase());
+
+    // Exclude admin user visits, /api/* paths, and (by default) bot user-agents if present on row
+    const cleanTrafficFilter = includeBots
+      ? `
+        (v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))
+        AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
+      `
+      : `
+        (v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))
+        AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
+        AND NOT (
+          COALESCE(to_jsonb(v)->>'user_agent', '') ILIKE ANY($4::text[])
+        )
+      `;
+
+    const baseParams = includeBots
+      ? [from, to, excludedEmails]
+      : [from, to, excludedEmails, BOT_UA_PATTERNS];
 
     const [
       summaryRes,
@@ -5060,7 +5133,6 @@ app.get(
       dailyVisitsRes,
       recentVisitsRes,
     ] = await Promise.all([
-      // 1) Overall + member vs guest counts & uniques (excluding admin visits)
       query(
         `SELECT
            COUNT(*)::int AS total_visits,
@@ -5071,11 +5143,10 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${adminFilter}`,
+           AND ${cleanTrafficFilter}`,
         baseParams
       ),
 
-      // 2) Guests only — per-URL totals + unique IPs
       query(
         `SELECT
            COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
@@ -5084,13 +5155,20 @@ app.get(
          FROM visitors v
          WHERE v.visit_date BETWEEN $1::date AND $2::date
            AND v.user_id IS NULL
+           AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
+           ${
+             includeBots
+               ? ""
+               : "AND NOT (COALESCE(to_jsonb(v)->>'user_agent', '') ILIKE ANY($3::text[]))"
+           }
          GROUP BY 1
          ORDER BY unique_guest_visits DESC, total_visits DESC
-         LIMIT $3`,
-        [from, to, topLimit]
+         LIMIT $${includeBots ? 3 : 4}`,
+        includeBots
+          ? [from, to, topLimit]
+          : [from, to, BOT_UA_PATTERNS, topLimit]
       ),
 
-      // 3) All non-admin traffic (guests + non-admin members) — per-URL totals
       query(
         `SELECT
            COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
@@ -5102,14 +5180,13 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${adminFilter}
+           AND ${cleanTrafficFilter}
          GROUP BY 1
          ORDER BY total_hits DESC, page_url ASC
-         LIMIT $4`,
+         LIMIT $${baseParams.length + 1}`,
         [...baseParams, topLimit]
       ),
 
-      // 4) Day-by-day non-admin visits breakdown
       query(
         `SELECT
            TO_CHAR(v.visit_date, 'YYYY-MM-DD') AS day,
@@ -5121,13 +5198,12 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${adminFilter}
+           AND ${cleanTrafficFilter}
          GROUP BY 1
          ORDER BY 1 ASC`,
         baseParams
       ),
 
-      // 5) Latest 30 non-admin visits in selected range
       query(
         `SELECT
            v.id,
@@ -5140,7 +5216,7 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${adminFilter}
+           AND ${cleanTrafficFilter}
          ORDER BY v.visit_date DESC, v.id DESC
          LIMIT 30`,
         baseParams
@@ -5153,6 +5229,7 @@ app.get(
 
     res.json({
       range: { from, to, mode },
+      botsExcluded: !includeBots,
       visitorsFromMembers: s.visitors_from_members ?? 0,
       visitorsFromGuests: s.visitors_from_guests ?? 0,
       uniqueMemberVisits,
@@ -5172,7 +5249,6 @@ app.get(
     });
   })
 );
-
 app.get(
   "/reports/members",
   authenticateToken,

@@ -4973,85 +4973,65 @@ app.get('/articles/:id/likes', authenticateToken, asyncHandler(async (req: Reque
 
 //------------------------------------------------------------------
 //======================= Admin Reports routes =====================
+// -------------------------
+// ADMIN REPORTS (Members & Visitors)
+// -------------------------
 
+const REPORT_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidReportDate(val: unknown): val is string {
+  return (
+    typeof val === "string" &&
+    REPORT_DATE_RE.test(val) &&
+    !Number.isNaN(Date.parse(`${val}T00:00:00Z`))
+  );
+}
+
+function getLocalTodayStr(tzOffsetMinutes = 0): string {
+  const offset = Number.isFinite(Number(tzOffsetMinutes)) ? Number(tzOffsetMinutes) : 0;
+  const localMs = Date.now() - offset * 60_000;
+  return new Date(localMs).toISOString().slice(0, 10);
+}
+
+function resolveReportRange(q: Record<string, unknown>) {
+  const today = getLocalTodayStr(Number(q.tzOffset ?? 0));
+
+  if (isValidReportDate(q.date)) {
+    return { from: q.date, to: q.date, mode: "single" as const };
+  }
+
+  const from = isValidReportDate(q.from) ? q.from : today;
+  const to = isValidReportDate(q.to) ? q.to : from;
+
+  return from <= to
+    ? { from, to, mode: "range" as const }
+    : { from: to, to: from, mode: "range" as const };
+}
+
+// Keep backwards compatibility if anything still hits /reports/members/new
 app.get(
   "/reports/members/new",
   authenticateToken,
   asyncHandler(async (req, res) => {
-      //--Check if is-admin
     if (!req.user?.isAdmin) {
       return res.status(403).json({ error: "Access denied. Admins only." });
     }
 
     const date = req.query.date as string;
-    if (!date) return res.status(400).json({ error: "Date is required" });
+    if (!isValidReportDate(date)) {
+      return res.status(400).json({ error: "Valid date (YYYY-MM-DD) is required" });
+    }
 
-    // Count new users who signed up on that date (using created_at timestamp with date range)
     const result = await query(
-      `SELECT COUNT(*) FROM users 
+      `SELECT COUNT(*)::int AS count
+       FROM users
        WHERE created_at >= $1::date AND created_at < ($1::date + INTERVAL '1 day')`,
       [date]
     );
-    const newMembersCount = parseInt(result.rows[0].count, 10);
-    res.json({ newMembersCount });
+    res.json({ newMembersCount: result.rows[0]?.count ?? 0 });
   })
 );
 
-/*app.get(
-  "/reports/visitors",
-  authenticateToken,
-  asyncHandler(async (req, res) => {
-    if (!req.user?.isAdmin) {
-      return res.status(403).json({ error: "Access denied. Admins only." });
-    }
-
-    const date = req.query.date as string;
-    if (!date) return res.status(400).json({ error: "Date is required" });
-
-    // Total visits from members
-    const visitorsFromMembersResult = await query(
-      `SELECT COUNT(*) AS count 
-       FROM visitors
-       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
-         AND user_id IS NOT NULL`,
-      [date]
-    );
-
-    // Total visits from guests
-    const visitorsFromGuestsResult = await query(
-      `SELECT COUNT(*) AS count 
-       FROM visitors
-       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
-         AND user_id IS NULL`,
-      [date]
-    );
-
-    // Unique member visits
-    const uniqueMemberVisitsResult = await query(
-      `SELECT COUNT(DISTINCT user_id) AS unique_count 
-       FROM visitors
-       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
-         AND user_id IS NOT NULL`,
-      [date]
-    );
-
-    // Unique guest visits - assuming you log 'ip_address' or similar for guests
-    const uniqueGuestVisitsResult = await query(
-      `SELECT COUNT(DISTINCT ip_address) AS unique_guest_count
-       FROM visitors
-       WHERE visit_date >= $1::date AND visit_date < ($1::date + INTERVAL '1 day')
-         AND user_id IS NULL`,
-      [date]
-    );
-
-    res.json({
-      visitorsFromMembers: Number(visitorsFromMembersResult.rows[0].count) || 0,
-      visitorsFromGuests: Number(visitorsFromGuestsResult.rows[0].count) || 0,
-      uniqueMemberVisits: Number(uniqueMemberVisitsResult.rows[0].unique_count) || 0,
-      uniqueGuestVisits: Number(uniqueGuestVisitsResult.rows[0].unique_guest_count) || 0, // new field
-    });
-  })
-); */
 app.get(
   "/reports/visitors",
   authenticateToken,
@@ -5060,79 +5040,123 @@ app.get(
       return res.status(403).json({ error: "Access denied. Admins only." });
     }
 
-    const { date, from, to } = req.query as { date?: string; from?: string; to?: string };
+    const { from, to, mode } = resolveReportRange(req.query as Record<string, unknown>);
+    const topLimit = Math.min(Math.max(parseInt(String(req.query.topLimit || "100"), 10) || 100, 1), 250);
 
-    let where = "";
-    let params: any[] = [];
+    const [
+      summaryRes,
+      topGuestUrlsRes,
+      topAllPagesRes,
+      dailyVisitsRes,
+      recentVisitsRes,
+    ] = await Promise.all([
+      // 1) Overall + member vs guest counts & uniques
+      query(
+        `SELECT
+           COUNT(*)::int AS total_visits,
+           COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int AS visitors_from_members,
+           COUNT(*) FILTER (WHERE user_id IS NULL)::int AS visitors_from_guests,
+           COUNT(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::int AS unique_member_visits,
+           COUNT(DISTINCT ip_address) FILTER (WHERE user_id IS NULL)::int AS unique_guest_visits
+         FROM visitors
+         WHERE visit_date BETWEEN $1::date AND $2::date`,
+        [from, to]
+      ),
 
-    if (date) {
-      where = "visit_date = $1::date";
-      params = [date];
-    } else if (from || to) {
-      where = `
-        visit_date >= COALESCE($1::date, (now() - interval '30 days')::date)
-        AND visit_date <= COALESCE($2::date, now()::date)
-      `;
-      params = [from || null, to || null];
-    } else {
-      where = "visit_date >= (now() - interval '30 days')::date";
-      params = [];
-    }
+      // 2) Guests only — per-URL totals + unique IPs (matches your existing table + keeps compatibility)
+      query(
+        `SELECT
+           COALESCE(NULLIF(TRIM(page_url), ''), '/') AS page_url,
+           COUNT(*)::int AS total_visits,
+           COUNT(DISTINCT ip_address)::int AS unique_guest_visits
+         FROM visitors
+         WHERE visit_date BETWEEN $1::date AND $2::date
+           AND user_id IS NULL
+         GROUP BY 1
+         ORDER BY unique_guest_visits DESC, total_visits DESC
+         LIMIT $3`,
+        [from, to, topLimit]
+      ),
 
-    const visitorsFromMembers = await query(
-      `SELECT COUNT(*)::int AS count
-       FROM visitors
-       WHERE ${where} AND user_id IS NOT NULL`,
-      params
-    );
+      // 3) All traffic (guests + members) — per-URL totals
+      query(
+        `SELECT
+           COALESCE(NULLIF(TRIM(page_url), ''), '/') AS page_url,
+           COUNT(*)::int AS total_hits,
+           COUNT(*) FILTER (WHERE user_id IS NULL)::int AS guest_hits,
+           COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int AS member_hits,
+           COUNT(DISTINCT ip_address) FILTER (WHERE user_id IS NULL)::int AS unique_guests,
+           COUNT(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::int AS unique_members
+         FROM visitors
+         WHERE visit_date BETWEEN $1::date AND $2::date
+         GROUP BY 1
+         ORDER BY total_hits DESC, page_url ASC
+         LIMIT $3`,
+        [from, to, topLimit]
+      ),
 
-    const visitorsFromGuests = await query(
-      `SELECT COUNT(*)::int AS count
-       FROM visitors
-       WHERE ${where} AND user_id IS NULL`,
-      params
-    );
+      // 4) Day-by-day visits breakdown
+      query(
+        `SELECT
+           TO_CHAR(visit_date, 'YYYY-MM-DD') AS day,
+           COUNT(*)::int AS total_visits,
+           COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int AS member_visits,
+           COUNT(*) FILTER (WHERE user_id IS NULL)::int AS guest_visits,
+           COUNT(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::int AS unique_members,
+           COUNT(DISTINCT ip_address) FILTER (WHERE user_id IS NULL)::int AS unique_guests
+         FROM visitors
+         WHERE visit_date BETWEEN $1::date AND $2::date
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [from, to]
+      ),
 
-    const uniqueMemberVisits = await query(
-      `SELECT COUNT(DISTINCT user_id)::int AS unique_count
-       FROM visitors
-       WHERE ${where} AND user_id IS NOT NULL`,
-      params
-    );
+      // 5) Latest 30 visits in selected range (with member name/email if logged in)
+      query(
+        `SELECT
+           v.id,
+           TO_CHAR(v.visit_date, 'YYYY-MM-DD') AS visit_date,
+           COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
+           v.user_id,
+           u.name AS member_name,
+           u.email AS member_email,
+           CASE WHEN v.user_id IS NOT NULL THEN 'member' ELSE 'guest' END AS visitor_type
+         FROM visitors v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.visit_date BETWEEN $1::date AND $2::date
+         ORDER BY v.visit_date DESC, v.id DESC
+         LIMIT 30`,
+        [from, to]
+      ),
+    ]);
 
-    const uniqueGuestVisits = await query(
-      `SELECT COUNT(DISTINCT ip_address)::int AS unique_guest_count
-       FROM visitors
-       WHERE ${where} AND user_id IS NULL`,
-      params
-    );
-
-    // Guests only — per-URL totals + unique IPs
-    const topGuestUrls = await query(
-      `SELECT
-          COALESCE(page_url,'/') AS page_url,
-          COUNT(*)::int AS total_visits,
-          COUNT(DISTINCT ip_address)::int AS unique_guest_visits
-       FROM visitors
-       WHERE ${where} AND user_id IS NULL
-       GROUP BY COALESCE(page_url,'/')
-       ORDER BY unique_guest_visits DESC, total_visits DESC
-       LIMIT 100`,
-      params
-    );
+    const s = summaryRes.rows[0] || {};
+    const uniqueMemberVisits = s.unique_member_visits ?? 0;
+    const uniqueGuestVisits = s.unique_guest_visits ?? 0;
 
     res.json({
-      visitorsFromMembers: visitorsFromMembers.rows[0]?.count ?? 0,
-      visitorsFromGuests:  visitorsFromGuests.rows[0]?.count ?? 0,
-      uniqueMemberVisits:  uniqueMemberVisits.rows[0]?.unique_count ?? 0,
-      uniqueGuestVisits:   uniqueGuestVisits.rows[0]?.unique_guest_count ?? 0,
-      topGuestUrls:        topGuestUrls.rows, // [{ page_url, total_visits, unique_guest_visits }]
+      range: { from, to, mode },
+      // Top-level fields preserved for backwards compatibility
+      visitorsFromMembers: s.visitors_from_members ?? 0,
+      visitorsFromGuests: s.visitors_from_guests ?? 0,
+      uniqueMemberVisits,
+      uniqueGuestVisits,
+      topGuestUrls: topGuestUrlsRes.rows,
+      // Detailed report fields
+      summary: {
+        totalVisits: s.total_visits ?? 0,
+        uniqueVisitors: uniqueMemberVisits + uniqueGuestVisits,
+        visitorsFromMembers: s.visitors_from_members ?? 0,
+        visitorsFromGuests: s.visitors_from_guests ?? 0,
+        uniqueMemberVisits,
+        uniqueGuestVisits,
+      },
+      topPages: topAllPagesRes.rows,
+      dailyVisits: dailyVisitsRes.rows,
+      recentVisits: recentVisitsRes.rows,
     });
   })
 );
-
-
-// -------------------------
 
 app.get(
   "/reports/members",
@@ -5142,56 +5166,83 @@ app.get(
       return res.status(403).json({ error: "Access denied. Admins only." });
     }
 
-    const { date, from, to } = req.query as {
-      date?: string;
-      from?: string;
-      to?: string;
-    };
+    const { from, to, mode } = resolveReportRange(req.query as Record<string, unknown>);
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const scope = req.query.scope === "range" ? "range" : "all";
 
-    // ---- 1) Total members (all-time) ----
-    const countResult = await query("SELECT COUNT(*)::int AS cnt FROM users");
-    const totalMembers = countResult.rows[0]?.cnt ?? 0;
+    const [
+      totalsRes,
+      newMembersRes,
+      dailySignupsRes,
+      membersRes,
+    ] = await Promise.all([
+      // 1) All-time + rolling 7d / 30d member totals
+      query(
+        `SELECT
+           COUNT(*)::int AS total_members,
+           COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '7 days'))::int AS last_7d_members,
+           COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '30 days'))::int AS last_30d_members
+         FROM users`
+      ),
 
-    // ---- 2) New members in selected day or range ----
-    let newWhere = "";
-    let newParams: any[] = [];
-    if (date) {
-      newWhere = "created_at::date = $1::date";
-      newParams = [date];
-    } else if (from || to) {
-      newWhere = `
-        created_at::date >= COALESCE($1::date, (now() - interval '30 days')::date)
-        AND created_at::date <= COALESCE($2::date, now()::date)
-      `;
-      newParams = [from || null, to || null];
-    } else {
-      // default last 30 days
-      newWhere = "created_at >= (now() - interval '30 days')";
-      newParams = [];
-    }
+      // 2) New members in selected range
+      query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM users
+         WHERE created_at::date BETWEEN $1::date AND $2::date`,
+        [from, to]
+      ),
 
-    const newMembersSql = `SELECT COUNT(*)::int AS cnt FROM users WHERE ${newWhere}`;
-    const newMembersResult = await query(newMembersSql, newParams);
-    const newMembersCount = newMembersResult.rows[0]?.cnt ?? 0;
+      // 3) Daily sign-ups across selected range
+      query(
+        `SELECT
+           TO_CHAR(created_at::date, 'YYYY-MM-DD') AS day,
+           COUNT(*)::int AS signups
+         FROM users
+         WHERE created_at::date BETWEEN $1::date AND $2::date
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [from, to]
+      ),
 
-    // ---- 3) Members list ordered by newest sign-up first (all-time) ----
-    // (If you prefer to filter this list by the selected range, replace WHERE TRUE with newWhere and pass newParams)
-    const membersResult = await query(
-      `SELECT id, name, email, created_at
-       FROM users
-       WHERE TRUE
-       ORDER BY created_at DESC NULLS LAST`,
-      []
-    );
+      // 4) Members list (all-time or filtered to range, with optional search)
+      query(
+        `SELECT id, name, email, created_at
+         FROM users
+         WHERE (
+           $1::text = 'all'
+           OR created_at::date BETWEEN $2::date AND $3::date
+         )
+         AND (
+           $4::text = ''
+           OR COALESCE(name, '') ILIKE '%' || $4 || '%'
+           OR COALESCE(email, '') ILIKE '%' || $4 || '%'
+         )
+         ORDER BY created_at DESC NULLS LAST, id DESC`,
+        [scope, from, to, search]
+      ),
+    ]);
+
+    const t = totalsRes.rows[0] || {};
+    const newMembersCount = newMembersRes.rows[0]?.cnt ?? 0;
 
     res.json({
-      totalMembers,
-      newMembersCount,           // <— added field
-      members: membersResult.rows,
+      range: { from, to, mode },
+      // Top-level fields preserved for backwards compatibility
+      totalMembers: t.total_members ?? 0,
+      newMembersCount,
+      members: membersRes.rows,
+      // Detailed report fields
+      summary: {
+        totalMembers: t.total_members ?? 0,
+        newMembersInRange: newMembersCount,
+        last7DaysMembers: t.last_7d_members ?? 0,
+        last30DaysMembers: t.last_30d_members ?? 0,
+      },
+      dailySignups: dailySignupsRes.rows,
     });
   })
 );
-
 //---------------Companies and Jobs posts reports------------------
 // ====================== COMPANIES: DAILY CREATED ======================
 app.get(

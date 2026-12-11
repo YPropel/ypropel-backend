@@ -477,12 +477,12 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
         )
       : null;
 
-    if (!existsResult || existsResult.rowCount === 0) {
+   /* if (!existsResult || existsResult.rowCount === 0) {
       await query(
         `INSERT INTO visitors (user_id, visit_date, page_url, ip_address) VALUES ($1, $2, $3, $4)`,
         [userId, visitDate, pageUrl, ipAddress]
       );
-    }
+    }*/
 
     next();
   } catch (error) {
@@ -5088,7 +5088,96 @@ const BOT_UA_PATTERNS = [
   "%playwright%",
   "%puppeteer%",
 ];
+const INTERNAL_API_PATHS = [
+  "/service-types",
+  "/pipeline-pillars",
+  "/jobs/pipeline-pillars",
+  "/us-states",
+  "/jobs/contact",
+  "/job-categories",
+];
 
+app.post(
+  "/track-visit",
+  asyncHandler(async (req: express.Request, res: express.Response) => {
+    const ua = String(req.headers["user-agent"] || "").toLowerCase();
+    if (
+      !ua ||
+      BLOCKED_SCRAPER_UAS.some((sig) => ua.includes(sig)) ||
+      ua.includes("bot") ||
+      ua.includes("crawl") ||
+      ua.includes("spider") ||
+      ua.includes("headless")
+    ) {
+      res.status(204).end();
+      return;
+    }
+
+    const rawPath =
+      typeof req.body?.pageUrl === "string" ? req.body.pageUrl.trim() : "/";
+    const pageUrl = rawPath.startsWith("/")
+      ? rawPath.split("?")[0].slice(0, 255)
+      : "/";
+
+    if (
+      pageUrl.startsWith("/api") ||
+      pageUrl.startsWith("/_next") ||
+      pageUrl.startsWith("/admin")
+    ) {
+      res.status(204).end();
+      return;
+    }
+
+    let userId: number | null = null;
+    const authHeader = String(req.headers.authorization || "");
+    if (authHeader.startsWith("Bearer ")) {
+      try {
+        const jwt = require("jsonwebtoken");
+        const decoded = jwt.verify(
+          authHeader.slice(7),
+          process.env.JWT_SECRET as string
+        ) as { id?: number; userId?: number; email?: string };
+        if (
+          decoded?.email &&
+          ADMIN_EXCLUDED_EMAILS.includes(decoded.email.toLowerCase())
+        ) {
+          res.status(204).end();
+          return;
+        }
+        userId = Number(decoded?.id ?? decoded?.userId) || null;
+      } catch {
+        userId = null;
+      }
+    }
+
+    const forwarded = req.headers["x-forwarded-for"];
+    const ipAddress = Array.isArray(forwarded)
+      ? forwarded[0]
+      : String(forwarded || req.socket.remoteAddress || "")
+          .split(",")[0]
+          .trim();
+
+    const visitDate = getLocalTodayStr(360);
+
+    await query(
+      `INSERT INTO visitors (user_id, visit_date, page_url, ip_address)
+       SELECT $1::int, $2::date, $3::text, $4::text
+       WHERE NOT EXISTS (
+         SELECT 1 FROM visitors
+         WHERE visit_date = $2::date
+           AND COALESCE(page_url, '/') = $3::text
+           AND (
+             ($1::int IS NOT NULL AND user_id = $1::int)
+             OR ($1::int IS NULL AND user_id IS NULL AND ip_address = $4::text)
+           )
+       )`,
+      [userId, visitDate, pageUrl, ipAddress || null]
+    );
+
+    res.status(204).end();
+  })
+);
+//----
 app.get(
   "/reports/visitors",
   authenticateToken,
@@ -5108,23 +5197,29 @@ app.get(
 
     const excludedEmails = ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase());
 
-    // Exclude admin user visits, /api/* paths, and (by default) bot user-agents if present on row
-    const cleanTrafficFilter = includeBots
-      ? `
-        (v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))
-        AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
-      `
-      : `
-        (v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))
-        AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
-        AND NOT (
-          COALESCE(to_jsonb(v)->>'user_agent', '') ILIKE ANY($4::text[])
-        )
-      `;
+    // Any guest IP making > 20 hits in a single day is treated as a scraper
+    const botIpsCte = `
+      WITH scraper_ips AS (
+        SELECT ip_address
+        FROM visitors
+        WHERE visit_date BETWEEN $1::date AND $2::date
+          AND user_id IS NULL
+          AND ip_address IS NOT NULL
+        GROUP BY visit_date, ip_address
+        HAVING COUNT(*) > 20
+      )
+    `;
+
+    const cleanFilter = includeBots
+      ? `(v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))`
+      : `(v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))
+         AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
+         AND COALESCE(TRIM(v.page_url), '/') <> ALL($4::text[])
+         AND (v.user_id IS NOT NULL OR v.ip_address IS NULL OR v.ip_address NOT IN (SELECT ip_address FROM scraper_ips))`;
 
     const baseParams = includeBots
       ? [from, to, excludedEmails]
-      : [from, to, excludedEmails, BOT_UA_PATTERNS];
+      : [from, to, excludedEmails, INTERNAL_API_PATHS];
 
     const [
       summaryRes,
@@ -5134,7 +5229,8 @@ app.get(
       recentVisitsRes,
     ] = await Promise.all([
       query(
-        `SELECT
+        `${botIpsCte}
+         SELECT
            COUNT(*)::int AS total_visits,
            COUNT(*) FILTER (WHERE v.user_id IS NOT NULL)::int AS visitors_from_members,
            COUNT(*) FILTER (WHERE v.user_id IS NULL)::int AS visitors_from_guests,
@@ -5143,34 +5239,30 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${cleanTrafficFilter}`,
+           AND ${cleanFilter}`,
         baseParams
       ),
 
       query(
-        `SELECT
+        `${botIpsCte}
+         SELECT
            COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
            COUNT(*)::int AS total_visits,
            COUNT(DISTINCT v.ip_address)::int AS unique_guest_visits
          FROM visitors v
+         LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
            AND v.user_id IS NULL
-           AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
-           ${
-             includeBots
-               ? ""
-               : "AND NOT (COALESCE(to_jsonb(v)->>'user_agent', '') ILIKE ANY($3::text[]))"
-           }
+           AND ${cleanFilter}
          GROUP BY 1
          ORDER BY unique_guest_visits DESC, total_visits DESC
-         LIMIT $${includeBots ? 3 : 4}`,
-        includeBots
-          ? [from, to, topLimit]
-          : [from, to, BOT_UA_PATTERNS, topLimit]
+         LIMIT $${baseParams.length + 1}`,
+        [...baseParams, topLimit]
       ),
 
       query(
-        `SELECT
+        `${botIpsCte}
+         SELECT
            COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
            COUNT(*)::int AS total_hits,
            COUNT(*) FILTER (WHERE v.user_id IS NULL)::int AS guest_hits,
@@ -5180,7 +5272,7 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${cleanTrafficFilter}
+           AND ${cleanFilter}
          GROUP BY 1
          ORDER BY total_hits DESC, page_url ASC
          LIMIT $${baseParams.length + 1}`,
@@ -5188,7 +5280,8 @@ app.get(
       ),
 
       query(
-        `SELECT
+        `${botIpsCte}
+         SELECT
            TO_CHAR(v.visit_date, 'YYYY-MM-DD') AS day,
            COUNT(*)::int AS total_visits,
            COUNT(*) FILTER (WHERE v.user_id IS NOT NULL)::int AS member_visits,
@@ -5198,14 +5291,15 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${cleanTrafficFilter}
+           AND ${cleanFilter}
          GROUP BY 1
          ORDER BY 1 ASC`,
         baseParams
       ),
 
       query(
-        `SELECT
+        `${botIpsCte}
+         SELECT
            v.id,
            TO_CHAR(v.visit_date, 'YYYY-MM-DD') AS visit_date,
            COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
@@ -5216,7 +5310,7 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
-           AND ${cleanTrafficFilter}
+           AND ${cleanFilter}
          ORDER BY v.visit_date DESC, v.id DESC
          LIMIT 30`,
         baseParams

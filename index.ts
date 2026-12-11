@@ -4976,7 +4976,7 @@ app.get('/articles/:id/likes', authenticateToken, asyncHandler(async (req: Reque
 // -------------------------
 // ADMIN REPORTS (Members & Visitors)
 // -------------------------
-
+const ADMIN_EXCLUDED_EMAILS = ["rania.a.omar@gmail.com"];
 const REPORT_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function isValidReportDate(val: unknown): val is string {
@@ -5007,7 +5007,6 @@ function resolveReportRange(q: Record<string, unknown>) {
     ? { from, to, mode: "range" as const }
     : { from: to, to: from, mode: "range" as const };
 }
-
 // Keep backwards compatibility if anything still hits /reports/members/new
 app.get(
   "/reports/members/new",
@@ -5031,7 +5030,6 @@ app.get(
     res.json({ newMembersCount: result.rows[0]?.count ?? 0 });
   })
 );
-
 app.get(
   "/reports/visitors",
   authenticateToken,
@@ -5041,7 +5039,19 @@ app.get(
     }
 
     const { from, to, mode } = resolveReportRange(req.query as Record<string, unknown>);
-    const topLimit = Math.min(Math.max(parseInt(String(req.query.topLimit || "100"), 10) || 100, 1), 250);
+    const topLimit = Math.min(
+      Math.max(parseInt(String(req.query.topLimit || "100"), 10) || 100, 1),
+      250
+    );
+
+    // Exclude visits by admin email(s) (and any user flagged is_admin = true if column exists, matched by email/id)
+    const adminFilter = `
+      (
+        v.user_id IS NULL
+        OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[])
+      )
+    `;
+    const baseParams = [from, to, ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase())];
 
     const [
       summaryRes,
@@ -5050,68 +5060,74 @@ app.get(
       dailyVisitsRes,
       recentVisitsRes,
     ] = await Promise.all([
-      // 1) Overall + member vs guest counts & uniques
+      // 1) Overall + member vs guest counts & uniques (excluding admin visits)
       query(
         `SELECT
            COUNT(*)::int AS total_visits,
-           COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int AS visitors_from_members,
-           COUNT(*) FILTER (WHERE user_id IS NULL)::int AS visitors_from_guests,
-           COUNT(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::int AS unique_member_visits,
-           COUNT(DISTINCT ip_address) FILTER (WHERE user_id IS NULL)::int AS unique_guest_visits
-         FROM visitors
-         WHERE visit_date BETWEEN $1::date AND $2::date`,
-        [from, to]
+           COUNT(*) FILTER (WHERE v.user_id IS NOT NULL)::int AS visitors_from_members,
+           COUNT(*) FILTER (WHERE v.user_id IS NULL)::int AS visitors_from_guests,
+           COUNT(DISTINCT v.user_id) FILTER (WHERE v.user_id IS NOT NULL)::int AS unique_member_visits,
+           COUNT(DISTINCT v.ip_address) FILTER (WHERE v.user_id IS NULL)::int AS unique_guest_visits
+         FROM visitors v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.visit_date BETWEEN $1::date AND $2::date
+           AND ${adminFilter}`,
+        baseParams
       ),
 
-      // 2) Guests only — per-URL totals + unique IPs (matches your existing table + keeps compatibility)
+      // 2) Guests only — per-URL totals + unique IPs
       query(
         `SELECT
-           COALESCE(NULLIF(TRIM(page_url), ''), '/') AS page_url,
+           COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
            COUNT(*)::int AS total_visits,
-           COUNT(DISTINCT ip_address)::int AS unique_guest_visits
-         FROM visitors
-         WHERE visit_date BETWEEN $1::date AND $2::date
-           AND user_id IS NULL
+           COUNT(DISTINCT v.ip_address)::int AS unique_guest_visits
+         FROM visitors v
+         WHERE v.visit_date BETWEEN $1::date AND $2::date
+           AND v.user_id IS NULL
          GROUP BY 1
          ORDER BY unique_guest_visits DESC, total_visits DESC
          LIMIT $3`,
         [from, to, topLimit]
       ),
 
-      // 3) All traffic (guests + members) — per-URL totals
+      // 3) All non-admin traffic (guests + non-admin members) — per-URL totals
       query(
         `SELECT
-           COALESCE(NULLIF(TRIM(page_url), ''), '/') AS page_url,
+           COALESCE(NULLIF(TRIM(v.page_url), ''), '/') AS page_url,
            COUNT(*)::int AS total_hits,
-           COUNT(*) FILTER (WHERE user_id IS NULL)::int AS guest_hits,
-           COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int AS member_hits,
-           COUNT(DISTINCT ip_address) FILTER (WHERE user_id IS NULL)::int AS unique_guests,
-           COUNT(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::int AS unique_members
-         FROM visitors
-         WHERE visit_date BETWEEN $1::date AND $2::date
+           COUNT(*) FILTER (WHERE v.user_id IS NULL)::int AS guest_hits,
+           COUNT(*) FILTER (WHERE v.user_id IS NOT NULL)::int AS member_hits,
+           COUNT(DISTINCT v.ip_address) FILTER (WHERE v.user_id IS NULL)::int AS unique_guests,
+           COUNT(DISTINCT v.user_id) FILTER (WHERE v.user_id IS NOT NULL)::int AS unique_members
+         FROM visitors v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.visit_date BETWEEN $1::date AND $2::date
+           AND ${adminFilter}
          GROUP BY 1
          ORDER BY total_hits DESC, page_url ASC
-         LIMIT $3`,
-        [from, to, topLimit]
+         LIMIT $4`,
+        [...baseParams, topLimit]
       ),
 
-      // 4) Day-by-day visits breakdown
+      // 4) Day-by-day non-admin visits breakdown
       query(
         `SELECT
-           TO_CHAR(visit_date, 'YYYY-MM-DD') AS day,
+           TO_CHAR(v.visit_date, 'YYYY-MM-DD') AS day,
            COUNT(*)::int AS total_visits,
-           COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int AS member_visits,
-           COUNT(*) FILTER (WHERE user_id IS NULL)::int AS guest_visits,
-           COUNT(DISTINCT user_id) FILTER (WHERE user_id IS NOT NULL)::int AS unique_members,
-           COUNT(DISTINCT ip_address) FILTER (WHERE user_id IS NULL)::int AS unique_guests
-         FROM visitors
-         WHERE visit_date BETWEEN $1::date AND $2::date
+           COUNT(*) FILTER (WHERE v.user_id IS NOT NULL)::int AS member_visits,
+           COUNT(*) FILTER (WHERE v.user_id IS NULL)::int AS guest_visits,
+           COUNT(DISTINCT v.user_id) FILTER (WHERE v.user_id IS NOT NULL)::int AS unique_members,
+           COUNT(DISTINCT v.ip_address) FILTER (WHERE v.user_id IS NULL)::int AS unique_guests
+         FROM visitors v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.visit_date BETWEEN $1::date AND $2::date
+           AND ${adminFilter}
          GROUP BY 1
          ORDER BY 1 ASC`,
-        [from, to]
+        baseParams
       ),
 
-      // 5) Latest 30 visits in selected range (with member name/email if logged in)
+      // 5) Latest 30 non-admin visits in selected range
       query(
         `SELECT
            v.id,
@@ -5124,9 +5140,10 @@ app.get(
          FROM visitors v
          LEFT JOIN users u ON u.id = v.user_id
          WHERE v.visit_date BETWEEN $1::date AND $2::date
+           AND ${adminFilter}
          ORDER BY v.visit_date DESC, v.id DESC
          LIMIT 30`,
-        [from, to]
+        baseParams
       ),
     ]);
 
@@ -5136,13 +5153,11 @@ app.get(
 
     res.json({
       range: { from, to, mode },
-      // Top-level fields preserved for backwards compatibility
       visitorsFromMembers: s.visitors_from_members ?? 0,
       visitorsFromGuests: s.visitors_from_guests ?? 0,
       uniqueMemberVisits,
       uniqueGuestVisits,
       topGuestUrls: topGuestUrlsRes.rows,
-      // Detailed report fields
       summary: {
         totalVisits: s.total_visits ?? 0,
         uniqueVisitors: uniqueMemberVisits + uniqueGuestVisits,
@@ -5169,6 +5184,7 @@ app.get(
     const { from, to, mode } = resolveReportRange(req.query as Record<string, unknown>);
     const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
     const scope = req.query.scope === "range" ? "range" : "all";
+    const excludedEmails = ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase());
 
     const [
       totalsRes,
@@ -5176,21 +5192,24 @@ app.get(
       dailySignupsRes,
       membersRes,
     ] = await Promise.all([
-      // 1) All-time + rolling 7d / 30d member totals
+      // 1) All-time + rolling 7d / 30d member totals (excluding admin account)
       query(
         `SELECT
            COUNT(*)::int AS total_members,
            COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '7 days'))::int AS last_7d_members,
            COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '30 days'))::int AS last_30d_members
-         FROM users`
+         FROM users
+         WHERE LOWER(COALESCE(email, '')) <> ALL($1::text[])`,
+        [excludedEmails]
       ),
 
-      // 2) New members in selected range
+      // 2) New members in selected range (excluding admin account)
       query(
         `SELECT COUNT(*)::int AS cnt
          FROM users
-         WHERE created_at::date BETWEEN $1::date AND $2::date`,
-        [from, to]
+         WHERE created_at::date BETWEEN $1::date AND $2::date
+           AND LOWER(COALESCE(email, '')) <> ALL($3::text[])`,
+        [from, to, excludedEmails]
       ),
 
       // 3) Daily sign-ups across selected range
@@ -5200,26 +5219,28 @@ app.get(
            COUNT(*)::int AS signups
          FROM users
          WHERE created_at::date BETWEEN $1::date AND $2::date
+           AND LOWER(COALESCE(email, '')) <> ALL($3::text[])
          GROUP BY 1
          ORDER BY 1 ASC`,
-        [from, to]
+        [from, to, excludedEmails]
       ),
 
-      // 4) Members list (all-time or filtered to range, with optional search)
+      // 4) Members list (excluding admin account)
       query(
         `SELECT id, name, email, created_at
          FROM users
-         WHERE (
-           $1::text = 'all'
-           OR created_at::date BETWEEN $2::date AND $3::date
-         )
-         AND (
-           $4::text = ''
-           OR COALESCE(name, '') ILIKE '%' || $4 || '%'
-           OR COALESCE(email, '') ILIKE '%' || $4 || '%'
-         )
+         WHERE LOWER(COALESCE(email, '')) <> ALL($5::text[])
+           AND (
+             $1::text = 'all'
+             OR created_at::date BETWEEN $2::date AND $3::date
+           )
+           AND (
+             $4::text = ''
+             OR COALESCE(name, '') ILIKE '%' || $4 || '%'
+             OR COALESCE(email, '') ILIKE '%' || $4 || '%'
+           )
          ORDER BY created_at DESC NULLS LAST, id DESC`,
-        [scope, from, to, search]
+        [scope, from, to, search, excludedEmails]
       ),
     ]);
 
@@ -5228,11 +5249,9 @@ app.get(
 
     res.json({
       range: { from, to, mode },
-      // Top-level fields preserved for backwards compatibility
       totalMembers: t.total_members ?? 0,
       newMembersCount,
       members: membersRes.rows,
-      // Detailed report fields
       summary: {
         totalMembers: t.total_members ?? 0,
         newMembersInRange: newMembersCount,

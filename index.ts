@@ -7524,7 +7524,6 @@ app.get(
     console.error("Error checking DB:", err);
   }
 })();
-//-------------
 
 app.listen(port, () => {
   console.log(`Server running on http://localhost:${port}`);

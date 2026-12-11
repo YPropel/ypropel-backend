@@ -6046,56 +6046,60 @@ app.post(
   "/jobs/:id/apply",
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
-    const userId = req.user?.userId;
-    const jobId = parseInt(req.params.id, 10);
-    const { resumeUrl, note } = req.body || {};
+    try {
+      const userId = req.user?.userId;
+      const jobId = parseInt(req.params.id, 10);
+      const { resumeUrl, note } = req.body || {};
 
-    if (!userId) return res.status(401).json({ error: "Unauthorized" });
-    if (isNaN(jobId)) return res.status(400).json({ error: "Invalid job id" });
+      if (!userId) return res.status(401).json({ error: "Unauthorized" });
+      if (isNaN(jobId)) return res.status(400).json({ error: "Invalid job id" });
 
-    // 1. Verify job exists and is active
-    const jobRes = await query(
-      "SELECT id, company_id, title, is_active FROM jobs WHERE id = $1",
-      [jobId]
-    );
-    if (jobRes.rows.length === 0 || !jobRes.rows[0].is_active) {
-      return res.status(404).json({ error: "Job not found or no longer active" });
-    }
-    const job = jobRes.rows[0];
+      const jobRes = await query(
+        "SELECT id, company_id, title, is_active FROM jobs WHERE id = $1",
+        [jobId]
+      );
+      if (jobRes.rows.length === 0 || !jobRes.rows[0].is_active) {
+        return res.status(404).json({ error: "Job not found or no longer active" });
+      }
+      const job = jobRes.rows[0];
 
-    // 2. Resolve resume: use passed resumeUrl OR user's saved resume_url
-    const userRes = await query(
-      "SELECT resume_url FROM users WHERE id = $1",
-      [userId]
-    );
-    const finalResumeUrl =
-      (typeof resumeUrl === "string" && resumeUrl.trim()) ||
-      userRes.rows[0]?.resume_url ||
-      null;
+      const userRes = await query(
+        "SELECT resume_url FROM users WHERE id = $1",
+        [userId]
+      );
+      const finalResumeUrl =
+        (typeof resumeUrl === "string" && resumeUrl.trim()) ||
+        userRes.rows[0]?.resume_url ||
+        null;
 
-    if (!finalResumeUrl) {
-      return res.status(400).json({
-        code: "RESUME_REQUIRED",
-        error: "Please upload a resume before submitting your application.",
+      if (!finalResumeUrl) {
+        return res.status(400).json({
+          code: "RESUME_REQUIRED",
+          error: "Please upload a resume before submitting your application.",
+        });
+      }
+
+      const appRes = await query(
+        `INSERT INTO job_applications (job_id, user_id, company_id, resume_url, note, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'Applied', NOW())
+         ON CONFLICT (job_id, user_id)
+         DO UPDATE SET
+           resume_url = EXCLUDED.resume_url,
+           note = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE job_applications.note END
+         RETURNING *`,
+        [jobId, userId, job.company_id || null, finalResumeUrl, String(note || "").trim()]
+      );
+
+      return res.status(201).json({
+        success: true,
+        application: appRes.rows[0],
+      });
+    } catch (err: any) {
+      console.error("Error in POST /jobs/:id/apply:", err);
+      return res.status(500).json({
+        error: err?.message || "Failed to submit application",
       });
     }
-
-    // 3. Save application (linked directly to job_id, user_id, and company_id)
-    const appRes = await query(
-      `INSERT INTO job_applications (job_id, user_id, company_id, resume_url, note, status, created_at)
-       VALUES ($1, $2, $3, $4, $5, 'Applied', NOW())
-       ON CONFLICT (job_id, user_id)
-       DO UPDATE SET
-         resume_url = EXCLUDED.resume_url,
-         note = CASE WHEN EXCLUDED.note <> '' THEN EXCLUDED.note ELSE job_applications.note END
-       RETURNING *`,
-      [jobId, userId, job.company_id || null, finalResumeUrl, String(note || "").trim()]
-    );
-
-    return res.status(201).json({
-      success: true,
-      application: appRes.rows[0],
-    });
   })
 );
 

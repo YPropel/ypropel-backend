@@ -869,6 +869,15 @@ app.post(
       );
       let user;
       if (existingUserRes.rows.length === 0) {
+        // Block suspicious emails or random-character names on new account creation
+        if (isSuspiciousEmail(email)) {
+          return res.status(400).json({ error: "Please enter a valid email address." });
+        }
+        const nameParts = name.split(/\s+/).filter(Boolean);
+        if (nameParts.some((part) => looksLikeRandomMash(part))) {
+          return res.status(400).json({ error: "Please use a valid name to register." });
+        }
+
         // Create a dummy password hash for Google OAuth users
         const dummyPassword = "google_oauth_dummy_password_" + Date.now();
         const dummyPasswordHash = await bcrypt.hash(dummyPassword, 10);
@@ -911,7 +920,6 @@ app.post(
     }
   })
 );
-
 
 // --- Forgot password
 app.post(
@@ -995,26 +1003,51 @@ const defaultProfilePhotos = [
 
 const signupLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5, // max 5 sign-up attempts per IP per 15 minutes
+  max: 3, // max 3 sign-up attempts per IP per 15 minutes
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many sign-up attempts from this IP. Please try again later." },
 });
 
+const BLOCKED_SIGNUP_EMAIL_DOMAINS = new Set([
+  "text.email",
+  "yandex.ru",
+  "mail.ru",
+  "tempmail.com",
+  "guerrillamail.com",
+  "10minutemail.com",
+  "mailinator.com",
+  "throwaway.email",
+  "yopmail.com",
+  "sharklasers.com",
+  "dispostable.com",
+]);
+
 function looksLikeRandomMash(value: string): boolean {
-  const cleaned = value.replace(/[^a-zA-Z]/g, "");
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+
+  // Reject digits inside human names (e.g., "9j78usW47U", "3vD6SiJ2b3")
+  if (/\d/.test(trimmed)) return true;
+
+  // Reject random mixed-case mid-word capitals like "rLqueUbIjX" or "C2a8ODI1wS"
+  const withoutFirst = trimmed.slice(1);
+  const midCaps = (withoutFirst.match(/[A-Z]/g) || []).length;
+  if (trimmed.length >= 6 && midCaps >= 2) return true;
+
+  const cleaned = trimmed.replace(/[^a-zA-Z]/g, "");
   if (cleaned.length < 4) return false;
 
   const lower = cleaned.toLowerCase();
 
-  // 1) Treat 'y' as a consonant when checking consonant clusters (catches "Dlmidzyjw", "Ibkrymsr", "Yrvyoz")
+  // 1) Consonant cluster of 4+ letters (treating 'y' as consonant)
   if (/[bcdfghjklmnpqrstvwxyz]{4,}/.test(lower)) return true;
 
-  // 2) No standard vowel (a, e, i, o, u) in words of 5+ letters (catches "Etkmw", "Pkjxy", "Jllpv")
+  // 2) No standard vowel (a, e, i, o, u) in words of 5+ letters
   if (cleaned.length >= 5 && !/[aeiou]/.test(lower)) return true;
 
-  // 3) Rare/unnatural bigrams in English/international names (catches "aefvzvssz", "Ykakv", "Sexzdbvi", "Qnq...")
-  if (/(zv|vz|qx|xq|jq|qj|zx|xz|kv$|jw$|kmw|yjw|vv|zz|kk|yy|iiy)/.test(lower)) {
+  // 3) Rare/unnatural bigrams & repeated rare letters
+  if (/(zv|vz|qx|xq|jq|qj|zx|xz|kv$|jw$|kmw|yjw|vv|zz|kk|yy|iiy|x[bcdfghjklmnpqrstvwxyz]|q[^u])/.test(lower)) {
     return true;
   }
 
@@ -1023,18 +1056,23 @@ function looksLikeRandomMash(value: string): boolean {
 
 function isSuspiciousEmail(email: string): boolean {
   const [localPart = "", domain = ""] = email.trim().toLowerCase().split("@");
-  // Bots frequently use Gmail dot-tricks like "tr.ev.o.r..cha.dwi.c.k95@gmail.com"
+  if (!localPart || !domain) return true;
+
+  if (BLOCKED_SIGNUP_EMAIL_DOMAINS.has(domain)) return true;
+
+  // Gmail dot-trick spam (e.g., "tr.ev.o.r..cha.dwi.c.k95@gmail.com")
   if (domain === "gmail.com" || domain === "googlemail.com") {
     const dotCount = (localPart.match(/\./g) || []).length;
     if (dotCount >= 3 || localPart.includes("..")) return true;
   }
+
   return false;
 }
-//------ prevent spams and bots with gebrish names to sign up---------
+
 function isBotSignupAttempt(req: Request, name: string, email: string): string | null {
   const { website, honeypot, company_website, formLoadedAt, elapsedMs } = req.body || {};
 
-  // 1) Honeypot fields (should always be empty for real users)
+  // 1) Honeypot fields
   if (
     (typeof website === "string" && website.trim() !== "") ||
     (typeof honeypot === "string" && honeypot.trim() !== "") ||
@@ -1043,7 +1081,7 @@ function isBotSignupAttempt(req: Request, name: string, email: string): string |
     return "Bot detected (honeypot triggered)";
   }
 
-  // 2) Submission speed check (supports either elapsedMs or formLoadedAt timestamp)
+  // 2) Submission speed check (when provided by frontend)
   let measuredElapsedMs: number | null = null;
   if (typeof elapsedMs === "number" && Number.isFinite(elapsedMs)) {
     measuredElapsedMs = elapsedMs;
@@ -1055,12 +1093,12 @@ function isBotSignupAttempt(req: Request, name: string, email: string): string |
     return "Please take a moment before submitting your registration.";
   }
 
-  // 3) Suspicious email check (e.g., Gmail dot-trick spam)
+  // 3) Suspicious / blocked email check
   if (isSuspiciousEmail(email)) {
-    return "Please enter a valid email address without extra dots.";
+    return "Please enter a valid email address.";
   }
 
-  // 4) Random-character name check (matches spam names like "Yeoflu Ibkrymsr")
+  // 4) Gibberish / bot name check
   const nameParts = name
     .trim()
     .split(/\s+/)

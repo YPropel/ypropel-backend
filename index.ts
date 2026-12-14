@@ -6321,6 +6321,7 @@ app.post(
 );
 // Member 1-click Easy Apply when job has no external apply_url
 // Member 1-click Easy Apply when job has no external apply_url
+// Member 1-click Easy Apply when job has no external apply_url
 app.post(
   "/jobs/:id/apply",
   authenticateToken,
@@ -6382,7 +6383,7 @@ app.post(
       const roleToAdd =
         (typeof pipelineRole === "string" && pipelineRole.trim()) ||
         (typeof job.category === "string" && job.category.trim()) ||
-        "Accounting & Finance";
+        null;
 
       if (optInPipeline !== false) {
         const rawRoles = userRes.rows[0]?.target_roles;
@@ -6400,11 +6401,12 @@ app.post(
           }
         }
 
-        const alreadyHasRole = existingRoles.some(
-          (r) => r.toLowerCase() === roleToAdd.toLowerCase()
-        );
+        const alreadyHasRole =
+          roleToAdd !== null &&
+          existingRoles.some((r) => r.toLowerCase() === roleToAdd.toLowerCase());
+
         const updatedRoles =
-          !alreadyHasRole && existingRoles.length < 3
+          roleToAdd && !alreadyHasRole && existingRoles.length < 3
             ? [...existingRoles, roleToAdd]
             : existingRoles;
 

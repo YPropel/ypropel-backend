@@ -6320,6 +6320,7 @@ app.post(
   })
 );
 // Member 1-click Easy Apply when job has no external apply_url
+// Member 1-click Easy Apply when job has no external apply_url
 app.post(
   "/jobs/:id/apply",
   authenticateToken,
@@ -6327,13 +6328,21 @@ app.post(
     try {
       const userId = req.user?.userId;
       const jobId = parseInt(req.params.id, 10);
-      const { resumeUrl, note } = req.body || {};
+      const { resumeUrl, note, optInPipeline = true, pipelineRole } = req.body || {};
 
       if (!userId) return res.status(401).json({ error: "Unauthorized" });
       if (isNaN(jobId)) return res.status(400).json({ error: "Invalid job id" });
 
       const jobRes = await query(
-        "SELECT id, company_id, title, is_active FROM jobs WHERE id = $1",
+        `SELECT j.id,
+                j.company_id,
+                j.title,
+                j.category,
+                COALESCE(c.name, j.company, 'this employer') AS company_name,
+                j.is_active
+         FROM jobs j
+         LEFT JOIN companies c ON c.id = j.company_id
+         WHERE j.id = $1`,
         [jobId]
       );
       if (jobRes.rows.length === 0 || !jobRes.rows[0].is_active) {
@@ -6342,7 +6351,7 @@ app.post(
       const job = jobRes.rows[0];
 
       const userRes = await query(
-        "SELECT resume_url FROM users WHERE id = $1",
+        "SELECT resume_url, target_roles FROM users WHERE id = $1",
         [userId]
       );
       const finalResumeUrl =
@@ -6368,9 +6377,56 @@ app.post(
         [jobId, userId, job.company_id || null, finalResumeUrl, String(note || "").trim()]
       );
 
+      // Automatically enroll candidate in the talent pipeline if optInPipeline is true
+      let pipelineEnrolled = false;
+      const roleToAdd =
+        (typeof pipelineRole === "string" && pipelineRole.trim()) ||
+        (typeof job.category === "string" && job.category.trim()) ||
+        "Accounting & Finance";
+
+      if (optInPipeline !== false) {
+        const rawRoles = userRes.rows[0]?.target_roles;
+        let existingRoles: string[] = [];
+        if (Array.isArray(rawRoles)) {
+          existingRoles = rawRoles.map((r) => String(r).trim()).filter(Boolean);
+        } else if (typeof rawRoles === "string" && rawRoles.trim()) {
+          try {
+            const parsed = JSON.parse(rawRoles);
+            if (Array.isArray(parsed)) {
+              existingRoles = parsed.map((r) => String(r).trim()).filter(Boolean);
+            }
+          } catch {
+            existingRoles = rawRoles.split(",").map((r) => r.trim()).filter(Boolean);
+          }
+        }
+
+        const alreadyHasRole = existingRoles.some(
+          (r) => r.toLowerCase() === roleToAdd.toLowerCase()
+        );
+        const updatedRoles =
+          !alreadyHasRole && existingRoles.length < 3
+            ? [...existingRoles, roleToAdd]
+            : existingRoles;
+
+        await query(
+          `UPDATE users
+           SET pipeline_opt_in = TRUE,
+               open_to_opportunities = TRUE,
+               target_roles = $1,
+               updated_at = NOW()
+           WHERE id = $2`,
+          [updatedRoles, userId]
+        );
+        pipelineEnrolled = true;
+      }
+
       return res.status(201).json({
         success: true,
         application: appRes.rows[0],
+        jobTitle: job.title,
+        companyName: job.company_name,
+        pipelineRole: roleToAdd,
+        pipelineEnrolled,
       });
     } catch (err: any) {
       console.error("Error in POST /jobs/:id/apply:", err);

@@ -79,10 +79,15 @@ function normalizeJobType(raw: any, title: string): string {
   return "entry_level";
 }
 
-// Helper: Infer category based on job title keywords (mapped to your job_categories)
-function inferCategoryFromTitle(title: string): string | null {
-  if (!title) return null;
+// Helper: Infer all matching categories based on job title keywords (mapped to your job_categories)
+function inferCategoriesFromTitle(title: string): string[] {
+  if (!title) return [];
   const lowerTitle = title.toLowerCase();
+  const matched: string[] = [];
+
+  const addMatch = (cat: string) => {
+    if (!matched.includes(cat)) matched.push(cat);
+  };
 
   if (
     lowerTitle.includes("engineer") ||
@@ -98,7 +103,7 @@ function inferCategoryFromTitle(title: string): string | null {
     lowerTitle.includes("database administrator") ||
     lowerTitle.includes("cloud")
   )
-    return "Engineering";
+    addMatch("Engineering");
 
   if (
     lowerTitle.includes("marketing") ||
@@ -107,14 +112,14 @@ function inferCategoryFromTitle(title: string): string | null {
     lowerTitle.includes("brand") ||
     lowerTitle.includes("public relations")
   )
-    return "Marketing";
+    addMatch("Marketing");
 
   if (
     lowerTitle.includes("sales") ||
     lowerTitle.includes("business development") ||
     lowerTitle.includes("account manager")
   )
-    return "Sales";
+    addMatch("Sales");
 
   if (
     lowerTitle.includes("designer") ||
@@ -122,7 +127,7 @@ function inferCategoryFromTitle(title: string): string | null {
     lowerTitle.includes("ux") ||
     lowerTitle.includes("ui")
   )
-    return "Design";
+    addMatch("Design");
 
   if (
     lowerTitle.includes("operations") ||
@@ -131,14 +136,14 @@ function inferCategoryFromTitle(title: string): string | null {
     lowerTitle.includes("procurement") ||
     lowerTitle.includes("supply chain")
   )
-    return "Operations";
+    addMatch("Operations");
 
   if (
     lowerTitle.includes("customer support") ||
     lowerTitle.includes("customer service") ||
     lowerTitle.includes("customer success")
   )
-    return "Customer Support";
+    addMatch("Customer Support");
 
   if (
     lowerTitle.includes("finance") ||
@@ -149,37 +154,48 @@ function inferCategoryFromTitle(title: string): string | null {
     lowerTitle.includes("analyst") ||
     lowerTitle.includes("investment")
   )
-    return "Finance";
+    addMatch("Finance");
 
   if (
     lowerTitle.includes("human resources") ||
     lowerTitle.includes("hr") ||
     lowerTitle.includes("recruiter")
   )
-    return "Human Resources";
+    addMatch("Human Resources");
 
   if (
     lowerTitle.includes("product manager") ||
     lowerTitle.includes("product owner") ||
     lowerTitle.includes("scrum master")
   )
-    return "Product Management";
+    addMatch("Product Management");
 
   if (
     lowerTitle.includes("data analyst") ||
     lowerTitle.includes("data science") ||
     lowerTitle.includes("business intelligence")
   )
-    return "Data Science";
+    addMatch("Data Science");
 
-  return null;
+  return matched;
 }
 
-// Map inferred category to valid categories fetched from DB
-function mapCategoryToValid(inferredCategory: string | null, validCategories: string[]): string | null {
-  if (!inferredCategory) return null;
-  const match = validCategories.find((cat) => cat.toLowerCase() === inferredCategory.toLowerCase());
-  return match || null;
+// Map inferred categories to valid categories fetched from DB
+function mapCategoriesToValid(
+  inferredCategories: string[],
+  validCategories: string[]
+): string[] {
+  const result: string[] = [];
+  for (const raw of inferredCategories) {
+    if (!raw) continue;
+    const match = validCategories.find(
+      (cat) => cat.toLowerCase() === raw.trim().toLowerCase()
+    );
+    if (match && !result.includes(match)) {
+      result.push(match);
+    }
+  }
+  return result;
 }
 
 // Fetch job categories from the database
@@ -310,9 +326,13 @@ router.post(
         const state = loc.area ? loc.area[2] || null : null;
         const country = loc.area ? loc.area[0] || null : null;
 
-        // Infer category and map to DB categories
-        const inferredCategoryRaw = job.category?.label || inferCategoryFromTitle(job.title);
-        const inferredCategory = mapCategoryToValid(inferredCategoryRaw, validCategories);
+        // Infer categories and map to DB categories
+        const inferredCategoriesRaw = [
+          ...(job.category?.label ? [job.category.label] : []),
+          ...inferCategoriesFromTitle(job.title),
+        ];
+        const matchedCategories = mapCategoriesToValid(inferredCategoriesRaw, validCategories);
+        const primaryCategory = matchedCategories[0] || null;
 
         try {
           await query(
@@ -323,7 +343,7 @@ router.post(
             [
               job.title,
               job.description,
-              inferredCategory,
+              primaryCategory,
               job.company?.display_name || null,
               job.location?.display_name || null,
               null,
@@ -543,8 +563,9 @@ router.post(
               }
             }
 
-            const inferredCategoryRaw = inferCategoryFromTitle(job.title);
-            const inferredCategory = mapCategoryToValid(inferredCategoryRaw, validCategories);
+            const inferredCategoriesRaw = inferCategoriesFromTitle(job.title);
+            const matchedCategories = mapCategoriesToValid(inferredCategoriesRaw, validCategories);
+            const primaryCategory = matchedCategories[0] || null;
 
             const existing = await query(
               "SELECT id FROM jobs WHERE title = $1 AND company = $2 AND location = $3",
@@ -565,7 +586,7 @@ router.post(
                 [
                   job.title,
                   job.description,
-                  inferredCategory,
+                  primaryCategory,
                   job.company || null,
                   job.locations || null,
                   null,
@@ -630,19 +651,14 @@ router.post(
         [sourceJobId]
       );
 
-      const categoryName = item.categories && item.categories.length > 0 ? item.categories[0] : "";
-      let categoryId: string | null = null;
-
-      if (categoryName) {
-        categoryId = await query(
-          "SELECT id FROM job_categories WHERE LOWER(name) = LOWER($1) LIMIT 1",
-          [categoryName.trim()]
-        ).then((res) => (res.rows.length > 0 ? res.rows[0].id : null));
-      }
-      if (!categoryId) {
-        const inferred = inferCategoryFromTitle(item.title || "");
-        categoryId = mapCategoryToValid(inferred, validCategories);
-      }
+      const feedCategories = Array.isArray(item.categories)
+        ? item.categories.map((c) => String(c || "").trim()).filter(Boolean)
+        : [];
+      const matchedCategories = mapCategoriesToValid(
+        [...feedCategories, ...inferCategoriesFromTitle(item.title || "")],
+        validCategories
+      );
+      const primaryCategory = matchedCategories[0] || null;
 
       let jobLocation = "onsite";
       const textToCheck = `${item.title} ${item.contentSnippet}`.toLowerCase();
@@ -652,7 +668,8 @@ router.post(
       const jobData = {
         title: item.title || "",
         description: item.content || "",
-        category: categoryId,
+        category: primaryCategory,
+        categories: matchedCategories,
         company: item.creator || item["dc:creator"] || "Unknown",
         location: jobLocation,
         requirements: "",
@@ -723,7 +740,22 @@ router.post(
       return res.status(400).json({ error: "Invalid URL format" });
     }
 
-    const extracted = {
+    const extracted: {
+      title: string;
+      company: string;
+      description: string;
+      requirements: string;
+      location: string;
+      country: string;
+      state: string;
+      city: string;
+      salary: string;
+      job_type: string;
+      expires_at: string;
+      apply_url: string;
+      category: string;
+      categories: string[];
+    } = {
       title: "",
       company: "",
       description: "",
@@ -737,6 +769,7 @@ router.post(
       expires_at: "",
       apply_url: rawUrl,
       category: "",
+      categories: [],
     };
 
     try {
@@ -891,10 +924,11 @@ router.post(
 
       if (extracted.title) {
         const validCategories = await fetchJobCategories();
-        const inferred = inferCategoryFromTitle(extracted.title);
-        const mapped = mapCategoryToValid(inferred, validCategories);
-        if (mapped) {
-          extracted.category = mapped;
+        const inferred = inferCategoriesFromTitle(extracted.title);
+        const mapped = mapCategoriesToValid(inferred, validCategories);
+        extracted.categories = mapped;
+        if (mapped.length > 0) {
+          extracted.category = mapped[0];
         }
       }
 

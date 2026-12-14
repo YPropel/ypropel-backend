@@ -4371,6 +4371,45 @@ app.delete(
 
 // Create job posting (admin only)
 const ALLOWED_LOCATIONS = ["Remote", "Onsite", "Hybrid"];
+//-- Category drop down to allow multiple select
+function normalizeCategoriesInput(
+  categoriesInput: unknown,
+  legacyCategoryInput: unknown
+): string[] {
+  const list: string[] = [];
+
+  const pushItem = (val: unknown) => {
+    if (typeof val !== "string") return;
+    for (const part of val.split(",")) {
+      const clean = part.trim();
+      if (
+        clean &&
+        !list.some((existing) => existing.toLowerCase() === clean.toLowerCase())
+      ) {
+        list.push(clean);
+      }
+    }
+  };
+
+  if (Array.isArray(categoriesInput)) {
+    categoriesInput.forEach(pushItem);
+  } else if (typeof categoriesInput === "string") {
+    try {
+      const parsed = JSON.parse(categoriesInput);
+      if (Array.isArray(parsed)) parsed.forEach(pushItem);
+      else pushItem(categoriesInput);
+    } catch {
+      pushItem(categoriesInput);
+    }
+  }
+
+  if (list.length === 0) {
+    pushItem(legacyCategoryInput);
+  }
+
+  return list;
+}
+//----------
 app.post(
   "/admin/jobs",
   authenticateToken,
@@ -4383,6 +4422,7 @@ app.post(
       title,
       description,
       category,
+      categories,
       company,
       location,
       requirements,
@@ -4390,29 +4430,36 @@ app.post(
       salary,
       is_active,
       expires_at,
-        job_type,  
-        country,
+      job_type,
+      country,
       state,
       city,
     } = req.body;
 
     const posted_by = req.user.userId;
-   
+
     if (location && !ALLOWED_LOCATIONS.includes(location)) {
-      return res.status(400).json({ error: "Invalid location value. Allowed: Remote, Onsite, Hybrid" });
+      return res
+        .status(400)
+        .json({ error: "Invalid location value. Allowed: Remote, Onsite, Hybrid" });
     }
+
+    const categoriesArr = normalizeCategoriesInput(categories, category);
+    const primaryCategory = categoriesArr[0] || null;
+
     // Convert empty or whitespace-only expires_at to null
     const expiresAtValue = expires_at && expires_at.trim() !== "" ? expires_at : null;
 
     const result = await query(
       `INSERT INTO jobs
-        (title, description, category, company, location, requirements, apply_url, salary, posted_by, posted_at, is_active, expires_at, job_type, country, state, city)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CURRENT_TIMESTAMP,$10,$11,$12,$13,$14,$15)
+        (title, description, category, categories, company, location, requirements, apply_url, salary, posted_by, posted_at, is_active, expires_at, job_type, country, state, city)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,CURRENT_TIMESTAMP,$11,$12,$13,$14,$15,$16)
        RETURNING *`,
       [
         title,
         description,
-        category,
+        primaryCategory,
+        categoriesArr,
         company,
         location,
         requirements,
@@ -4421,11 +4468,10 @@ app.post(
         posted_by,
         is_active ?? true,
         expiresAtValue,
-        job_type || 'entry_level',
+        job_type || "entry_level",
         country,
         state,
         city,
-        
       ]
     );
 
@@ -4463,6 +4509,7 @@ app.put(
       title,
       description,
       category,
+      categories,
       company,
       location,
       requirements,
@@ -4476,9 +4523,14 @@ app.put(
       city,
     } = req.body;
 
-     if (location && !ALLOWED_LOCATIONS.includes(location)) {
-      return res.status(400).json({ error: "Invalid location value. Allowed: Remote, Onsite, Hybrid" });
+    if (location && !ALLOWED_LOCATIONS.includes(location)) {
+      return res
+        .status(400)
+        .json({ error: "Invalid location value. Allowed: Remote, Onsite, Hybrid" });
     }
+
+    const categoriesArr = normalizeCategoriesInput(categories, category);
+    const primaryCategory = categoriesArr[0] || null;
 
     // Convert empty or whitespace-only expires_at to null
     const expiresAtValue = expires_at && expires_at.trim() !== "" ? expires_at : null;
@@ -4488,23 +4540,25 @@ app.put(
         title=$1,
         description=$2,
         category=$3,
-        company=$4,
-        location=$5,
-        requirements=$6,
-        apply_url=$7,
-        salary=$8,
-        is_active=$9,
-        expires_at=$10,
-        job_type=$11,
-        country=$12,
-        state=$13,
-        city=$14
-      WHERE id=$15
+        categories=$4,
+        company=$5,
+        location=$6,
+        requirements=$7,
+        apply_url=$8,
+        salary=$9,
+        is_active=$10,
+        expires_at=$11,
+        job_type=$12,
+        country=$13,
+        state=$14,
+        city=$15
+      WHERE id=$16
       RETURNING *`,
       [
         title,
         description,
-        category,
+        primaryCategory,
+        categoriesArr,
         company,
         location,
         requirements,
@@ -4730,6 +4784,7 @@ app.post(
 
         // category
         const category = categorizeTitle(title);
+        const categoriesArr = category ? [category] : [];
 
         // ensure company
         const company = await getOrCreateCompanyByName(companyName, req.user.userId);
@@ -4746,17 +4801,18 @@ app.post(
 
         await query(
           `INSERT INTO jobs
-            (title, description, category, company, location, requirements, apply_url,
+            (title, description, category, categories, company, location, requirements, apply_url,
              posted_by, posted_at, is_active, expires_at, salary, job_type,
              country, state, city, source_job_id, status, company_id, plan_type, is_featured)
            VALUES
-            ($1, $2, $3, $4, $5, $6, $7,
-             $8, $9, $10, NOW() + INTERVAL '30 days', $11, $12,
-             $13, $14, $15, $16, 'published', $17, 'free', FALSE)`,
+            ($1, $2, $3, $4, $5, $6, $7, $8,
+             $9, $10, $11, NOW() + INTERVAL '30 days', $12, $13,
+             $14, $15, $16, $17, 'published', $18, 'free', FALSE)`,
           [
             title,
             r["description"] || r["full_description"] || null,
             category,
+            categoriesArr,
             companyName || null,
             locationLabel,
             null, // requirements
@@ -4773,7 +4829,7 @@ app.post(
             company_id,
           ]
         );
-
+        
         inserted++;
         console.log(`✅ Row ${rowIndex}: INSERTED`);
       } catch (err: any) {
@@ -4819,23 +4875,30 @@ app.get(
       queryStr += ` AND jobs.country = $${params.length}`;
     }
     if (state) {
-  params.push(state); // for jobs.state
-  params.push(state); // for us_states.name
-  const stateParam1 = params.length - 1; // index of first param (jobs.state)
-  const stateParam2 = params.length;     // index of second param (us_states.name)
-  queryStr += ` AND (jobs.state = $${stateParam1} OR LOWER(us_states.name) = LOWER($${stateParam2}))`;
-}
+      params.push(state); // for jobs.state
+      params.push(state); // for us_states.name
+      const stateParam1 = params.length - 1;
+      const stateParam2 = params.length;
+      queryStr += ` AND (jobs.state = $${stateParam1} OR LOWER(us_states.name) = LOWER($${stateParam2}))`;
+    }
     if (city) {
-  let cityStr = "";
-  if (typeof city === "string") {
-    cityStr = city.toLowerCase();
-  }
-  params.push(cityStr);
-  queryStr += ` AND LOWER(jobs.city) = $${params.length}`;
-}
+      let cityStr = "";
+      if (typeof city === "string") {
+        cityStr = city.toLowerCase();
+      }
+      params.push(cityStr);
+      queryStr += ` AND LOWER(jobs.city) = $${params.length}`;
+    }
     if (category) {
-      params.push(category);
-      queryStr += ` AND jobs.category = $${params.length}`;
+      params.push(String(category).trim());
+      const catParam = params.length;
+      queryStr += ` AND (
+        EXISTS (
+          SELECT 1 FROM unnest(jobs.categories) AS c
+          WHERE LOWER(TRIM(c)) = LOWER($${catParam})
+        )
+        OR LOWER(TRIM(COALESCE(jobs.category, ''))) = LOWER($${catParam})
+      )`;
     }
 
     queryStr += " ORDER BY jobs.posted_at DESC";
@@ -6247,6 +6310,7 @@ app.post(
       title,
       description,
       category,
+      categories,
       location,
       requirements,
       applyUrl,
@@ -6259,22 +6323,22 @@ app.post(
       sessionId,
     } = req.body;
 
+    const categoriesArr = normalizeCategoriesInput(categories, category);
+    const primaryCategory = categoriesArr[0] || null;
+
     if (
       !title ||
       !description ||
-      !category ||
+      categoriesArr.length === 0 ||
       !jobType ||
       !location ||
       !country ||
       !state ||
       !city ||
       !planType
-    )
-    {
+    ) {
       return res.status(400).json({ error: "All required fields must be filled." });
     }
-    
-   
 
     const ALLOWED_PLANS = ["free", "pay_per_post", "subscription"];
     if (!ALLOWED_PLANS.includes(planType)) {
@@ -6343,7 +6407,10 @@ app.post(
         });
       }
     } else if (planType === "pay_per_post" && !isAdmin) {
-      const check = await verifyPayPerPostSession(String(sessionId || "").trim(), Number(userId));
+      const check = await verifyPayPerPostSession(
+        String(sessionId || "").trim(),
+        Number(userId)
+      );
       if (!check.valid) {
         return res.status(check.status).json({ error: check.error });
       }
@@ -6370,18 +6437,19 @@ app.post(
     try {
       const result = await query(
         `INSERT INTO jobs
-          (title, description, category, company_id, company, location, requirements, apply_url, salary, job_type, country, state, city, expires_at, is_active, plan_type, stripe_session_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, true, $15, $16)
+          (title, description, category, categories, company_id, company, location, requirements, apply_url, salary, job_type, country, state, city, expires_at, is_active, plan_type, stripe_session_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, true, $16, $17)
          RETURNING *`,
         [
           title,
           description,
-          category,
+          primaryCategory,
+          categoriesArr,
           company_id_resolved,
           companyName,
           location,
           requirements,
-         applyUrl && String(applyUrl).trim() !== "" ? String(applyUrl).trim() : null,
+          applyUrl && String(applyUrl).trim() !== "" ? String(applyUrl).trim() : null,
           salary,
           jobType,
           country,
@@ -6424,6 +6492,7 @@ app.post(
                 j.company_id,
                 j.title,
                 j.category,
+                j.categories,
                 COALESCE(c.name, j.company, 'this employer') AS company_name,
                 j.is_active
          FROM jobs j
@@ -6465,8 +6534,9 @@ app.post(
 
       // Automatically enroll candidate in the talent pipeline if optInPipeline is true
       let pipelineEnrolled = false;
-      const roleToAdd =
+     const roleToAdd =
         (typeof pipelineRole === "string" && pipelineRole.trim()) ||
+        (Array.isArray(job.categories) && job.categories[0]?.trim()) ||
         (typeof job.category === "string" && job.category.trim()) ||
         null;
 
@@ -6591,7 +6661,8 @@ app.put(
       return res.status(404).json({ error: "Job not found" });
     }
 
-    const companyId = jobRes.rows[0].company_id;
+    const existingJob = jobRes.rows[0];
+    const companyId = existingJob.company_id;
     const ownerRes = await query(
       "SELECT user_id FROM companies WHERE id = $1",
       [companyId]
@@ -6610,6 +6681,7 @@ app.put(
       title,
       description,
       category,
+      categories,
       location,
       requirements,
       applyUrl,
@@ -6623,37 +6695,43 @@ app.put(
       is_active,
     } = req.body;
 
-    const nextLocation = location ?? jobRes.rows[0].location;
+    const nextLocation = location ?? existingJob.location;
     if (nextLocation && !ALLOWED_LOCATIONS.includes(nextLocation)) {
       return res.status(400).json({
         error: "Invalid location value. Allowed: Remote, Onsite, Hybrid",
       });
     }
 
-    const nextCategory = category ?? jobRes.rows[0].category;
-    const nextPillarSlug = await resolvePillarSlugForCategory(nextCategory);
+    const hasCategoryUpdate = categories !== undefined || category !== undefined;
+    const nextCategories = hasCategoryUpdate
+      ? normalizeCategoriesInput(categories, category)
+      : normalizeCategoriesInput(existingJob.categories, existingJob.category);
+    const nextPrimaryCategory = nextCategories[0] || null;
+    const nextPillarSlug = await resolvePillarSlugForCategory(nextPrimaryCategory);
 
     const updated = await query(
       `UPDATE jobs
        SET title = COALESCE($1, title),
            description = COALESCE($2, description),
-           category = COALESCE($3, category),
-           pillar_slug = COALESCE($4, pillar_slug),
-           location = COALESCE($5, location),
-           requirements = COALESCE($6, requirements),
-           apply_url = COALESCE($7, apply_url),
-           salary = COALESCE($8, salary),
-           job_type = COALESCE($9, job_type),
-           country = COALESCE($10, country),
-           state = COALESCE($11, state),
-           city = COALESCE($12, city),
-           is_active = COALESCE($13, is_active)
-       WHERE id = $14
+           category = $3,
+           categories = $4,
+           pillar_slug = COALESCE($5, pillar_slug),
+           location = COALESCE($6, location),
+           requirements = COALESCE($7, requirements),
+           apply_url = COALESCE($8, apply_url),
+           salary = COALESCE($9, salary),
+           job_type = COALESCE($10, job_type),
+           country = COALESCE($11, country),
+           state = COALESCE($12, state),
+           city = COALESCE($13, city),
+           is_active = COALESCE($14, is_active)
+       WHERE id = $15
        RETURNING *`,
       [
         title ?? null,
         description ?? null,
-        category ?? null,
+        nextPrimaryCategory,
+        nextCategories,
         nextPillarSlug,
         location ?? null,
         requirements ?? null,

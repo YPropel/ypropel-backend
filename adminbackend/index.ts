@@ -10,6 +10,128 @@ interface AuthRequest extends Request {
   user?: { userId: number; email?: string; isAdmin?: boolean };
 }
 
+function inferCategoriesFromTitle(title: string): string[] {
+  if (!title) return [];
+  const lowerTitle = title.toLowerCase();
+  const matched: string[] = [];
+
+  const addMatch = (cat: string) => {
+    if (!matched.includes(cat)) matched.push(cat);
+  };
+
+  if (
+    lowerTitle.includes("engineer") ||
+    lowerTitle.includes("developer") ||
+    lowerTitle.includes("software") ||
+    lowerTitle.includes("qa") ||
+    lowerTitle.includes("devops") ||
+    lowerTitle.includes("data scientist") ||
+    lowerTitle.includes("machine learning") ||
+    lowerTitle.includes("ai") ||
+    lowerTitle.includes("network") ||
+    lowerTitle.includes("system administrator") ||
+    lowerTitle.includes("database administrator") ||
+    lowerTitle.includes("cloud")
+  )
+    addMatch("Engineering");
+
+  if (
+    lowerTitle.includes("marketing") ||
+    lowerTitle.includes("social media") ||
+    lowerTitle.includes("content") ||
+    lowerTitle.includes("brand") ||
+    lowerTitle.includes("public relations")
+  )
+    addMatch("Marketing");
+
+  if (
+    lowerTitle.includes("sales") ||
+    lowerTitle.includes("business development") ||
+    lowerTitle.includes("account manager")
+  )
+    addMatch("Sales");
+
+  if (
+    lowerTitle.includes("designer") ||
+    lowerTitle.includes("graphic") ||
+    lowerTitle.includes("ux") ||
+    lowerTitle.includes("ui")
+  )
+    addMatch("Design");
+
+  if (
+    lowerTitle.includes("operations") ||
+    lowerTitle.includes("project manager") ||
+    lowerTitle.includes("logistics") ||
+    lowerTitle.includes("procurement") ||
+    lowerTitle.includes("supply chain")
+  )
+    addMatch("Operations");
+
+  if (
+    lowerTitle.includes("customer support") ||
+    lowerTitle.includes("customer service") ||
+    lowerTitle.includes("customer success")
+  )
+    addMatch("Customer Support");
+
+  if (
+    lowerTitle.includes("finance") ||
+    lowerTitle.includes("accountant") ||
+    lowerTitle.includes("controller") ||
+    lowerTitle.includes("tax") ||
+    lowerTitle.includes("payroll") ||
+    lowerTitle.includes("analyst") ||
+    lowerTitle.includes("investment")
+  )
+    addMatch("Finance");
+
+  if (
+    lowerTitle.includes("human resources") ||
+    lowerTitle.includes("hr") ||
+    lowerTitle.includes("recruiter")
+  )
+    addMatch("Human Resources");
+
+  if (
+    lowerTitle.includes("product manager") ||
+    lowerTitle.includes("product owner") ||
+    lowerTitle.includes("scrum master")
+  )
+    addMatch("Product Management");
+
+  if (
+    lowerTitle.includes("data analyst") ||
+    lowerTitle.includes("data science") ||
+    lowerTitle.includes("business intelligence")
+  )
+    addMatch("Data Science");
+
+  return matched;
+}
+
+function mapCategoriesToValid(
+  inferredCategories: string[],
+  validCategories: string[]
+): string[] {
+  const result: string[] = [];
+  for (const raw of inferredCategories) {
+    if (!raw) continue;
+    const match = validCategories.find(
+      (cat) => cat.toLowerCase() === raw.trim().toLowerCase()
+    );
+    if (match && !result.includes(match)) {
+      result.push(match);
+    }
+  }
+  return result;
+}
+
+async function fetchJobCategories(): Promise<string[]> {
+  const result = await query("SELECT name FROM job_categories");
+  return result.rows.map((row) => row.name);
+}
+
 // Async wrapper to catch errors
 function asyncHandler(
   fn: (req: AuthRequest, res: Response, next: NextFunction) => Promise<any>
@@ -108,6 +230,8 @@ router.post(
     const jobs = response.data.results;
     console.log(`Fetched ${jobs.length} jobs from Adzuna.`);
 
+    const validCategories = await fetchJobCategories();
+
     let insertedCount = 0;
 
     for (const job of jobs) {
@@ -133,6 +257,13 @@ router.post(
       const state = loc.area ? loc.area[2] || null : null;
       const country = loc.area ? loc.area[0] || null : null;
 
+      const inferredCategoriesRaw = [
+        ...(job.category?.label ? [job.category.label] : []),
+        ...inferCategoriesFromTitle(job.title),
+      ];
+      const matchedCategories = mapCategoriesToValid(inferredCategoriesRaw, validCategories);
+      const primaryCategory = matchedCategories[0] || null;
+
       try {
         await query(
           `INSERT INTO jobs (
@@ -142,7 +273,7 @@ router.post(
           [
             job.title,
             job.description,
-            job.category?.label || null,
+            primaryCategory,
             job.company?.display_name || null,
             job.location?.display_name || null,
             null,

@@ -537,11 +537,29 @@ app.post(
       return res.status(403).json({ error: "Admins only" });
     }
 
-    const { subject, htmlBody, recipientEmails } = req.body;
+    const {
+      subject,
+      htmlBody,
+      recipientEmails,
+      jobId,
+      skipAlreadySent = true,
+    } = req.body;
 
     if (!subject || !htmlBody) {
       return res.status(400).json({ error: "subject and htmlBody required" });
     }
+
+    const cleanJobId = jobId ? String(jobId).trim() : "";
+    const finalSubject =
+      cleanJobId && !subject.includes(`#${cleanJobId}`)
+        ? `${subject.trim()} [Job #${cleanJobId}]`
+        : subject.trim();
+
+    const templateName = cleanJobId
+      ? `admin_targeted_job_${cleanJobId}`
+      : Array.isArray(recipientEmails) && recipientEmails.length > 0
+      ? "admin_targeted"
+      : "admin_broadcast";
 
     const cleanedEmails: string[] = Array.isArray(recipientEmails)
       ? recipientEmails
@@ -570,7 +588,6 @@ app.post(
 
     const users = usersResult.rows;
 
-    // Helper: format plain line breaks into clean HTML paragraphs if raw text was entered
     const formatBodyHtml = (raw: string, firstName: string) => {
       let personalized = raw
         .replace(/\{\{\s*name\s*\}\}|\{\s*name\s*\}/gi, firstName)
@@ -580,12 +597,16 @@ app.post(
 
       if (!hasBlockHtml) {
         personalized = personalized
-          .split(/\n\s*\n/) // double newline = new paragraph
-          .map((para) => `<p style="margin: 0 0 14px 0; line-height: 1.5;">${para.trim().replace(/\n/g, "<br />")}</p>`)
+          .split(/\n\s*\n/)
+          .map(
+            (para) =>
+              `<p style="margin: 0 0 14px 0; line-height: 1.5;">${para
+                .trim()
+                .replace(/\n/g, "<br />")}</p>`
+          )
           .join("");
       }
 
-      // Auto-prepend "Hi {firstName}," if the message doesn't already start with a greeting
       const plainStart = personalized.replace(/<[^>]+>/g, "").trim();
       if (!/^(hi|hello|dear)\b/i.test(plainStart)) {
         personalized = `<p style="margin: 0 0 14px 0; line-height: 1.5;">Hi ${firstName},</p>${personalized}`;
@@ -596,31 +617,45 @@ app.post(
 
     let sent = 0;
     let failed = 0;
+    let skipped = 0;
 
     for (const user of users) {
       try {
+        if (skipAlreadySent) {
+          const { rows: existing } = await query(
+            `SELECT 1 FROM email_log
+             WHERE user_id = $1
+               AND (
+                 template_name = $2
+                 OR LOWER(subject) = LOWER($3)
+               )
+             LIMIT 1`,
+            [user.id, templateName, finalSubject]
+          );
+
+          if (existing.length > 0) {
+            skipped++;
+            continue;
+          }
+        }
+
         const firstName =
           (user.name || "").trim().split(/\s+/)[0] || "there";
 
         const personalizedHtml = formatBodyHtml(htmlBody, firstName);
         const finalHtml = wrapWithUnsubscribe(user.id, personalizedHtml);
 
-        await sendEmail(user.email, subject, finalHtml);
+        await sendEmail(user.email, finalSubject, finalHtml);
 
         await query(
           `INSERT INTO email_log (user_id, email, subject, template_name)
            VALUES ($1, $2, $3, $4)`,
-          [
-            user.id,
-            user.email,
-            subject,
-            cleanedEmails.length > 0 ? "admin_targeted" : "admin_broadcast",
-          ]
+          [user.id, user.email, finalSubject, templateName]
         );
 
         sent++;
       } catch (error) {
-        console.error(`Failed to send to ${user.email}`, error);
+        console.error(`[EMAIL-BROADCAST] Failed for ${user.email}`, error);
         failed++;
       }
     }
@@ -629,6 +664,7 @@ app.post(
       success: true,
       sent,
       failed,
+      skipped,
       total: users.length,
     });
   })

@@ -537,21 +537,40 @@ app.post(
       return res.status(403).json({ error: "Admins only" });
     }
 
-    const { subject, htmlBody } = req.body;
+    const { subject, htmlBody, recipientEmails } = req.body;
 
     if (!subject || !htmlBody) {
       return res.status(400).json({ error: "subject and htmlBody required" });
     }
 
-    // Get all users who have not unsubscribed
-   const { rows: users } = await query(
-  `SELECT u.id, u.email, u.name
-   FROM users u
-   LEFT JOIN email_preferences p ON p.user_id = u.id
-   WHERE COALESCE(p.marketing_emails_enabled, TRUE) = TRUE
-     AND u.email IS NOT NULL
-     AND u.email = 'rania.a.omar@gmail.com'`  
-);
+    const cleanedEmails: string[] = Array.isArray(recipientEmails)
+      ? recipientEmails
+          .map((e) => String(e).trim().toLowerCase())
+          .filter(Boolean)
+      : [];
+
+    let usersResult;
+
+    if (cleanedEmails.length > 0) {
+      // Targeted mode: send ONLY to the specified email addresses
+      usersResult = await query(
+        `SELECT u.id, u.email, u.name
+         FROM users u
+         WHERE LOWER(u.email) = ANY($1::text[])`,
+        [cleanedEmails]
+      );
+    } else {
+      // Broadcast mode: send to all opted-in users
+      usersResult = await query(
+        `SELECT u.id, u.email, u.name
+         FROM users u
+         LEFT JOIN email_preferences p ON p.user_id = u.id
+         WHERE COALESCE(p.marketing_emails_enabled, TRUE) = TRUE
+           AND u.email IS NOT NULL`
+      );
+    }
+
+    const users = usersResult.rows;
 
     let sent = 0;
     let failed = 0;
@@ -566,7 +585,12 @@ app.post(
         await query(
           `INSERT INTO email_log (user_id, email, subject, template_name)
            VALUES ($1, $2, $3, $4)`,
-          [user.id, user.email, subject, "admin_broadcast"]
+          [
+            user.id,
+            user.email,
+            subject,
+            cleanedEmails.length > 0 ? "admin_targeted" : "admin_broadcast",
+          ]
         );
 
         sent++;

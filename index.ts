@@ -552,7 +552,6 @@ app.post(
     let usersResult;
 
     if (cleanedEmails.length > 0) {
-      // Targeted mode: send ONLY to the specified email addresses
       usersResult = await query(
         `SELECT u.id, u.email, u.name
          FROM users u
@@ -560,7 +559,6 @@ app.post(
         [cleanedEmails]
       );
     } else {
-      // Broadcast mode: send to all opted-in users
       usersResult = await query(
         `SELECT u.id, u.email, u.name
          FROM users u
@@ -572,16 +570,43 @@ app.post(
 
     const users = usersResult.rows;
 
+    // Helper: format plain line breaks into clean HTML paragraphs if raw text was entered
+    const formatBodyHtml = (raw: string, firstName: string) => {
+      let personalized = raw
+        .replace(/\{\{\s*name\s*\}\}|\{\s*name\s*\}/gi, firstName)
+        .trim();
+
+      const hasBlockHtml = /<(p|div|br|ul|ol|table|h[1-6])\b/i.test(personalized);
+
+      if (!hasBlockHtml) {
+        personalized = personalized
+          .split(/\n\s*\n/) // double newline = new paragraph
+          .map((para) => `<p style="margin: 0 0 14px 0; line-height: 1.5;">${para.trim().replace(/\n/g, "<br />")}</p>`)
+          .join("");
+      }
+
+      // Auto-prepend "Hi {firstName}," if the message doesn't already start with a greeting
+      const plainStart = personalized.replace(/<[^>]+>/g, "").trim();
+      if (!/^(hi|hello|dear)\b/i.test(plainStart)) {
+        personalized = `<p style="margin: 0 0 14px 0; line-height: 1.5;">Hi ${firstName},</p>${personalized}`;
+      }
+
+      return personalized;
+    };
+
     let sent = 0;
     let failed = 0;
 
     for (const user of users) {
       try {
-        const finalHtml = wrapWithUnsubscribe(user.id, htmlBody);
+        const firstName =
+          (user.name || "").trim().split(/\s+/)[0] || "there";
+
+        const personalizedHtml = formatBodyHtml(htmlBody, firstName);
+        const finalHtml = wrapWithUnsubscribe(user.id, personalizedHtml);
 
         await sendEmail(user.email, subject, finalHtml);
 
-        // Log email
         await query(
           `INSERT INTO email_log (user_id, email, subject, template_name)
            VALUES ($1, $2, $3, $4)`,

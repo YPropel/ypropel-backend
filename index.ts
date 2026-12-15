@@ -5433,6 +5433,28 @@ const INTERNAL_API_PATHS = [
   "/job-categories",
 ];
 
+const TOR_AND_SCRAPER_IP_PREFIXES = [
+  "185.220.",
+  "45.66.35.",
+  "109.70.100.",
+  "171.25.193.",
+  "5.2.69.",
+  "204.8.96.",
+  "185.150.28.",
+  "185.129.62.",
+  "185.225.69.",
+  "109.71.252.",
+];
+
+const GUEST_ONLY_BOT_PATHS = new Set([
+  "/createcompany",
+  "/upload-resume",
+  "/members",
+  "/company-pools",
+  "/my-company-pools",
+  "/profile",
+]);
+
 app.post(
   "/track-visit",
   asyncHandler(async (req: express.Request, res: express.Response) => {
@@ -5458,7 +5480,9 @@ app.post(
     if (
       pageUrl.startsWith("/api") ||
       pageUrl.startsWith("/_next") ||
-      pageUrl.startsWith("/admin")
+      pageUrl.startsWith("/admin") ||
+      pageUrl.includes("[") ||
+      pageUrl.includes("]")
     ) {
       res.status(204).end();
       return;
@@ -5468,10 +5492,9 @@ app.post(
     const authHeader = String(req.headers.authorization || "");
     if (authHeader.startsWith("Bearer ")) {
       try {
-        const jwt = require("jsonwebtoken");
         const decoded = jwt.verify(
           authHeader.slice(7),
-          process.env.JWT_SECRET as string
+          JWT_SECRET
         ) as { id?: number; userId?: number; email?: string };
         if (
           decoded?.email &&
@@ -5486,12 +5509,29 @@ app.post(
       }
     }
 
+    // Unauthenticated hits on member/employer-only routes are always crawlers
+    if (!userId && GUEST_ONLY_BOT_PATHS.has(pageUrl.toLowerCase())) {
+      res.status(204).end();
+      return;
+    }
+
     const forwarded = req.headers["x-forwarded-for"];
-    const ipAddress = Array.isArray(forwarded)
-      ? forwarded[0]
-      : String(forwarded || req.socket.remoteAddress || "")
-          .split(",")[0]
-          .trim();
+    const ipAddress = (
+      Array.isArray(forwarded)
+        ? forwarded[0]
+        : String(forwarded || req.socket.remoteAddress || "")
+            .split(",")[0]
+            .trim()
+    ).trim();
+
+    if (
+      !userId &&
+      ipAddress &&
+      TOR_AND_SCRAPER_IP_PREFIXES.some((prefix) => ipAddress.startsWith(prefix))
+    ) {
+      res.status(204).end();
+      return;
+    }
 
     const visitDate = getLocalTodayStr(360);
 
@@ -5506,6 +5546,16 @@ app.post(
              ($1::int IS NOT NULL AND user_id = $1::int)
              OR ($1::int IS NULL AND user_id IS NULL AND ip_address = $4::text)
            )
+       )
+       AND (
+         $1::int IS NOT NULL
+         OR $4::text IS NULL
+         OR (
+           SELECT COUNT(*) FROM visitors
+           WHERE visit_date = $2::date
+             AND user_id IS NULL
+             AND ip_address = $4::text
+         ) < 8
        )`,
       [userId, visitDate, pageUrl, ipAddress || null]
     );
@@ -5532,17 +5582,33 @@ app.get(
     );
 
     const excludedEmails = ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase());
+    const torLikePatterns = TOR_AND_SCRAPER_IP_PREFIXES.map((p) => `${p}%`);
+    const guestBotPaths = Array.from(GUEST_ONLY_BOT_PATHS);
 
-    // Any guest IP making > 20 hits in a single day is treated as a scraper
+    // Flag any guest IP that:
+    // - made > 8 guest hits in a single day, OR
+    // - requested an uninterpolated Next.js route like /[id], OR
+    // - belongs to known Tor exit-node / scraper subnets
     const botIpsCte = `
       WITH scraper_ips AS (
-        SELECT ip_address
+        SELECT DISTINCT ip_address
         FROM visitors
         WHERE visit_date BETWEEN $1::date AND $2::date
           AND user_id IS NULL
           AND ip_address IS NOT NULL
-        GROUP BY visit_date, ip_address
-        HAVING COUNT(*) > 20
+          AND (
+            page_url LIKE '%[%'
+            OR ip_address LIKE ANY($5::text[])
+            OR ip_address IN (
+              SELECT ip_address
+              FROM visitors
+              WHERE visit_date BETWEEN $1::date AND $2::date
+                AND user_id IS NULL
+                AND ip_address IS NOT NULL
+              GROUP BY visit_date, ip_address
+              HAVING COUNT(*) > 8
+            )
+          )
       )
     `;
 
@@ -5550,12 +5616,24 @@ app.get(
       ? `(v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))`
       : `(v.user_id IS NULL OR LOWER(COALESCE(u.email, '')) <> ALL($3::text[]))
          AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '/api%'
+         AND COALESCE(TRIM(v.page_url), '/') NOT LIKE '%[%'
          AND COALESCE(TRIM(v.page_url), '/') <> ALL($4::text[])
-         AND (v.user_id IS NOT NULL OR v.ip_address IS NULL OR v.ip_address NOT IN (SELECT ip_address FROM scraper_ips))`;
+         AND (
+           v.user_id IS NOT NULL
+           OR (
+             LOWER(COALESCE(TRIM(v.page_url), '/')) <> ALL($6::text[])
+             AND (v.ip_address IS NULL OR v.ip_address NOT IN (SELECT ip_address FROM scraper_ips))
+           )
+         )`;
 
-    const baseParams = includeBots
-      ? [from, to, excludedEmails]
-      : [from, to, excludedEmails, INTERNAL_API_PATHS];
+    const baseParams = [
+      from,
+      to,
+      excludedEmails,
+      INTERNAL_API_PATHS,
+      torLikePatterns,
+      guestBotPaths,
+    ];
 
     const [
       summaryRes,

@@ -98,6 +98,7 @@ const app = express();
 
 app.use(cors(corsOptions));
 //app.use(express.json());
+// --- Bot & Crawler Blocking Middleware ---
 const BLOCKED_SCRAPER_UAS = [
   "ahrefsbot",
   "semrushbot",
@@ -110,19 +111,66 @@ const BLOCKED_SCRAPER_UAS = [
   "ccbot",
   "petalbot",
   "python-requests",
+  "aiohttp",
   "scrapy",
   "go-http-client",
+  "node-fetch",
+  "undici",
+  "curl/",
+  "wget/",
+  "headlesschrome",
+  "phantomjs",
+  "puppeteer",
+  "playwright",
+  "selenium",
 ];
 
-app.use((req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const ua = String(req.headers["user-agent"] || "").toLowerCase();
-  if (ua && BLOCKED_SCRAPER_UAS.some((sig) => ua.includes(sig))) {
-    res.status(403).send("Forbidden");
+const STRICT_NO_BOT_PATHS = [
+  /^\/auth\/signup$/i,
+  /^\/auth\/signin$/i,
+  /^\/auth\/forgot-password$/i,
+  /^\/auth\/reset-password$/i,
+  /^\/auth\/google-login$/i,
+  /^\/jobs\/\d+\/apply$/i,
+  /^\/jobs\/\d+\/interest$/i,
+  /^\/companies\/post-job$/i,
+  /^\/admin/i,
+];
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.method === "OPTIONS") {
+    return next();
+  }
+
+  // Allow Render cron and Stripe webhook routes to use their own auth/signature checks
+  if (req.path.startsWith("/cron/") || req.originalUrl === "/webhooks/stripe") {
+    return next();
+  }
+
+  const ua = String(req.headers["user-agent"] || "").trim().toLowerCase();
+  const isStrictPath = STRICT_NO_BOT_PATHS.some((rx) => rx.test(req.path));
+  const isKnownBotUa =
+    !ua ||
+    ua.length < 10 ||
+    BLOCKED_SCRAPER_UAS.some((sig) => ua.includes(sig));
+
+  // Block known scraper/headless UAs on write/auth/admin/apply routes, or empty/tiny UAs on strict routes
+  if (
+    (isStrictPath && isKnownBotUa) ||
+    (req.method !== "GET" && BLOCKED_SCRAPER_UAS.some((sig) => ua.includes(sig)))
+  ) {
+    res.status(403).json({ error: "Automated requests are not permitted." });
     return;
   }
+
+  // Block headless browser hints on strict routes
+  if (isStrictPath && String(req.headers["sec-ch-ua"] || "").includes("HeadlessChrome")) {
+    res.status(403).json({ error: "Automated requests are not permitted." });
+    return;
+  }
+
   next();
 });
-
 app.use((req, res, next) => {
  const fullUrl = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
   console.log(`${req.method} ${fullUrl}`);
@@ -1099,6 +1147,7 @@ const BLOCKED_SIGNUP_EMAIL_DOMAINS = new Set([
   "yandex.ru",
   "mail.ru",
   "tempmail.com",
+  "temp-mail.org",
   "guerrillamail.com",
   "10minutemail.com",
   "mailinator.com",
@@ -1106,6 +1155,15 @@ const BLOCKED_SIGNUP_EMAIL_DOMAINS = new Set([
   "yopmail.com",
   "sharklasers.com",
   "dispostable.com",
+  "trashmail.com",
+  "getnada.com",
+  "maildrop.cc",
+  "fakeinbox.com",
+  "1secmail.com",
+  "1secmail.org",
+  "1secmail.net",
+  "emailondeck.com",
+  "mohmal.com",
 ]);
 
 function looksLikeRandomMash(value: string): boolean {
@@ -1166,7 +1224,7 @@ function isBotSignupAttempt(req: Request, name: string, email: string): string |
     return "Bot detected (honeypot triggered)";
   }
 
-  // 2) Submission speed check (when provided by frontend)
+  // 2) Require valid submission timing (catches raw API script POSTs that omit timing)
   let measuredElapsedMs: number | null = null;
   if (typeof elapsedMs === "number" && Number.isFinite(elapsedMs)) {
     measuredElapsedMs = elapsedMs;
@@ -1174,7 +1232,7 @@ function isBotSignupAttempt(req: Request, name: string, email: string): string |
     measuredElapsedMs = Date.now() - formLoadedAt;
   }
 
-  if (measuredElapsedMs !== null && measuredElapsedMs < 2000) {
+  if (measuredElapsedMs === null || measuredElapsedMs < 2000) {
     return "Please take a moment before submitting your registration.";
   }
 
@@ -1183,11 +1241,13 @@ function isBotSignupAttempt(req: Request, name: string, email: string): string |
     return "Please enter a valid email address.";
   }
 
-  // 4) Gibberish / bot name check
-  const nameParts = name
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
+  // 4) Gibberish / single-string bot name check
+  const trimmedName = name.trim();
+  const nameParts = trimmedName.split(/\s+/).filter(Boolean);
+
+  if (nameParts.length === 1 && trimmedName.length >= 13) {
+    return "Please enter your full name.";
+  }
 
   if (nameParts.some((part) => looksLikeRandomMash(part))) {
     return "Please enter your real name rather than random characters.";
@@ -5188,6 +5248,25 @@ app.get('/articles/:id/likes', authenticateToken, asyncHandler(async (req: Reque
 // ADMIN REPORTS (Members & Visitors)
 // -------------------------
 const ADMIN_EXCLUDED_EMAILS = ["rania.a.omar@gmail.com"];
+const NON_BOT_MEMBER_SQL = `
+  COALESCE(is_bot, FALSE) = FALSE
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@mailinator.com'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@yopmail.com'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@tempmail.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@temp-mail.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@guerrillamail.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@10minutemail.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@trashmail.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@dispostable.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@sharklasers.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@getnada.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@maildrop.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@fakeinbox.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@1secmail.%'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@yandex.ru'
+  AND LOWER(COALESCE(email, '')) NOT LIKE '%@mail.ru'
+  AND LOWER(COALESCE(name, '')) NOT SIMILAR TO '%(bot|crawler|spider|scraper|testbot)%'
+`;
 const REPORT_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function isValidReportDate(val: unknown): val is string {
@@ -5220,25 +5299,96 @@ function resolveReportRange(q: Record<string, unknown>) {
 }
 // Keep backwards compatibility if anything still hits /reports/members/new
 app.get(
-  "/reports/members/new",
+  "/reports/members",
   authenticateToken,
   asyncHandler(async (req, res) => {
     if (!req.user?.isAdmin) {
       return res.status(403).json({ error: "Access denied. Admins only." });
     }
 
-    const date = req.query.date as string;
-    if (!isValidReportDate(date)) {
-      return res.status(400).json({ error: "Valid date (YYYY-MM-DD) is required" });
-    }
+    const { from, to, mode } = resolveReportRange(req.query as Record<string, unknown>);
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const scope = req.query.scope === "range" ? "range" : "all";
+    const excludedEmails = ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase());
 
-    const result = await query(
-      `SELECT COUNT(*)::int AS count
-       FROM users
-       WHERE created_at >= $1::date AND created_at < ($1::date + INTERVAL '1 day')`,
-      [date]
-    );
-    res.json({ newMembersCount: result.rows[0]?.count ?? 0 });
+    const [
+      totalsRes,
+      newMembersRes,
+      dailySignupsRes,
+      membersRes,
+    ] = await Promise.all([
+      // 1) All-time + rolling 7d / 30d member totals (excluding admin & bot accounts)
+      query(
+        `SELECT
+           COUNT(*)::int AS total_members,
+           COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '7 days'))::int AS last_7d_members,
+           COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '30 days'))::int AS last_30d_members
+         FROM users
+         WHERE LOWER(COALESCE(email, '')) <> ALL($1::text[])
+           AND ${NON_BOT_MEMBER_SQL}`,
+        [excludedEmails]
+      ),
+
+      // 2) New members in selected range (excluding admin & bot accounts)
+      query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM users
+         WHERE created_at::date BETWEEN $1::date AND $2::date
+           AND LOWER(COALESCE(email, '')) <> ALL($3::text[])
+           AND ${NON_BOT_MEMBER_SQL}`,
+        [from, to, excludedEmails]
+      ),
+
+      // 3) Daily sign-ups across selected range (excluding admin & bot accounts)
+      query(
+        `SELECT
+           TO_CHAR(created_at::date, 'YYYY-MM-DD') AS day,
+           COUNT(*)::int AS signups
+         FROM users
+         WHERE created_at::date BETWEEN $1::date AND $2::date
+           AND LOWER(COALESCE(email, '')) <> ALL($3::text[])
+           AND ${NON_BOT_MEMBER_SQL}
+         GROUP BY 1
+         ORDER BY 1 ASC`,
+        [from, to, excludedEmails]
+      ),
+
+      // 4) Members list (excluding admin & bot accounts)
+      query(
+        `SELECT id, name, email, created_at
+         FROM users
+         WHERE LOWER(COALESCE(email, '')) <> ALL($5::text[])
+           AND ${NON_BOT_MEMBER_SQL}
+           AND (
+             $1::text = 'all'
+             OR created_at::date BETWEEN $2::date AND $3::date
+           )
+           AND (
+             $4::text = ''
+             OR COALESCE(name, '') ILIKE '%' || $4 || '%'
+             OR COALESCE(email, '') ILIKE '%' || $4 || '%'
+           )
+         ORDER BY created_at DESC NULLS LAST, id DESC`,
+        [scope, from, to, search, excludedEmails]
+      ),
+    ]);
+
+    const t = totalsRes.rows[0] || {};
+    const newMembersCount = newMembersRes.rows[0]?.cnt ?? 0;
+
+    res.json({
+      range: { from, to, mode },
+      totalMembers: t.total_members ?? 0,
+      newMembersCount,
+      members: membersRes.rows,
+      summary: {
+        totalMembers: t.total_members ?? 0,
+        newMembersInRange: newMembersCount,
+        last7DaysMembers: t.last_7d_members ?? 0,
+        last30DaysMembers: t.last_30d_members ?? 0,
+      },
+      dailySignups: dailySignupsRes.rows,
+    });
   })
 );
 // Common bot / scraper user-agent patterns (case-insensitive)
@@ -5526,95 +5676,6 @@ app.get(
       topPages: topAllPagesRes.rows,
       dailyVisits: dailyVisitsRes.rows,
       recentVisits: recentVisitsRes.rows,
-    });
-  })
-);
-app.get(
-  "/reports/members",
-  authenticateToken,
-  asyncHandler(async (req, res) => {
-    if (!req.user?.isAdmin) {
-      return res.status(403).json({ error: "Access denied. Admins only." });
-    }
-
-    const { from, to, mode } = resolveReportRange(req.query as Record<string, unknown>);
-    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
-    const scope = req.query.scope === "range" ? "range" : "all";
-    const excludedEmails = ADMIN_EXCLUDED_EMAILS.map((e) => e.toLowerCase());
-
-    const [
-      totalsRes,
-      newMembersRes,
-      dailySignupsRes,
-      membersRes,
-    ] = await Promise.all([
-      // 1) All-time + rolling 7d / 30d member totals (excluding admin account)
-      query(
-        `SELECT
-           COUNT(*)::int AS total_members,
-           COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '7 days'))::int AS last_7d_members,
-           COUNT(*) FILTER (WHERE created_at >= (CURRENT_DATE - INTERVAL '30 days'))::int AS last_30d_members
-         FROM users
-         WHERE LOWER(COALESCE(email, '')) <> ALL($1::text[])`,
-        [excludedEmails]
-      ),
-
-      // 2) New members in selected range (excluding admin account)
-      query(
-        `SELECT COUNT(*)::int AS cnt
-         FROM users
-         WHERE created_at::date BETWEEN $1::date AND $2::date
-           AND LOWER(COALESCE(email, '')) <> ALL($3::text[])`,
-        [from, to, excludedEmails]
-      ),
-
-      // 3) Daily sign-ups across selected range
-      query(
-        `SELECT
-           TO_CHAR(created_at::date, 'YYYY-MM-DD') AS day,
-           COUNT(*)::int AS signups
-         FROM users
-         WHERE created_at::date BETWEEN $1::date AND $2::date
-           AND LOWER(COALESCE(email, '')) <> ALL($3::text[])
-         GROUP BY 1
-         ORDER BY 1 ASC`,
-        [from, to, excludedEmails]
-      ),
-
-      // 4) Members list (excluding admin account)
-      query(
-        `SELECT id, name, email, created_at
-         FROM users
-         WHERE LOWER(COALESCE(email, '')) <> ALL($5::text[])
-           AND (
-             $1::text = 'all'
-             OR created_at::date BETWEEN $2::date AND $3::date
-           )
-           AND (
-             $4::text = ''
-             OR COALESCE(name, '') ILIKE '%' || $4 || '%'
-             OR COALESCE(email, '') ILIKE '%' || $4 || '%'
-           )
-         ORDER BY created_at DESC NULLS LAST, id DESC`,
-        [scope, from, to, search, excludedEmails]
-      ),
-    ]);
-
-    const t = totalsRes.rows[0] || {};
-    const newMembersCount = newMembersRes.rows[0]?.cnt ?? 0;
-
-    res.json({
-      range: { from, to, mode },
-      totalMembers: t.total_members ?? 0,
-      newMembersCount,
-      members: membersRes.rows,
-      summary: {
-        totalMembers: t.total_members ?? 0,
-        newMembersInRange: newMembersCount,
-        last7DaysMembers: t.last_7d_members ?? 0,
-        last30DaysMembers: t.last_30d_members ?? 0,
-      },
-      dailySignups: dailySignupsRes.rows,
     });
   })
 );

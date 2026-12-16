@@ -8180,7 +8180,11 @@ app.post(
 
     companyImportRunning = true;
     try {
-      const deps = { query, categorizeTitle, splitLocation, getOrCreateCompanyByName };
+      const deps = {
+        query, categorizeTitle, splitLocation,
+        // companies.user_id is required: the admin running the import owns new companies
+        getOrCreateCompanyByName: (name: string) => getOrCreateCompanyByName(name, req.user.userId),
+      };
       return res.json(await importCompanyJobs(deps, req.body?.dryRun === true));
     } finally {
       companyImportRunning = false;

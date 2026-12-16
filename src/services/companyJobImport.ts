@@ -65,6 +65,35 @@ const STATES: Record<string, string> = Object.fromEntries(
    "Wisconsin:WI,Wyoming:WY,District of Columbia:DC").split(",").map((p) => p.split(":"))
 );
 
+// ---- United States only. A location we cannot recognise is left out. ----
+const US_WORDS = /\b(United States|USA)\b|\bU\.S\.(A\.)?|\bUS\b/;
+const FOREIGN = /\b(Canada|Ontario|Quebec|British Columbia|Toronto|Vancouver|Montreal|Ottawa|United Kingdom|UK|England|London|Ireland|Dublin|India|Bangalore|Bengaluru|Hyderabad|Pune|Mumbai|Delhi|Gurgaon|Germany|Berlin|Munich|France|Paris|Spain|Madrid|Barcelona|Netherlands|Amsterdam|Poland|Warsaw|Romania|Bucharest|Sweden|Stockholm|Switzerland|Zurich|Israel|Tel Aviv|Singapore|Japan|Tokyo|China|Beijing|Shanghai|Hong Kong|Korea|Seoul|Taiwan|Australia|Sydney|Melbourne|Brazil|Sao Paulo|S\u00e3o Paulo|Mexico|Colombia|Bogota|Argentina|Dubai|Philippines|Manila|Europe|EMEA|APAC|LATAM)\b/i;
+const US_CITIES = /\b(New York|NYC|San Francisco|Seattle|Austin|Boston|Chicago|Los Angeles|Denver|Atlanta|Houston|Dallas|Miami|Washington|San Jose|San Diego|Palo Alto|Mountain View|Philadelphia|Phoenix|Pittsburgh)\b/i;
+const CODES = new Set(Object.values(STATES));
+const SHARED_CODES = new Set(["CA", "IN", "DE", "CO", "ID", "IL", "MA"]); // also country codes
+const STATE_NAMES = new RegExp(`\\b(${Object.keys(STATES).join("|")})\\b`, "i");
+
+function stateIn(part: string): string | null {
+  const code = [...part.matchAll(/,\s*([A-Z]{2})\b/g)].map((m) => m[1]).find((c) => CODES.has(c));
+  if (code) return code;
+  const name = part.match(STATE_NAMES)?.[1].toLowerCase();
+  const key = Object.keys(STATES).find((n) => n.toLowerCase() === name);
+  return key ? STATES[key] : null;
+}
+
+function isUS(part: string): boolean {
+  if (US_WORDS.test(part)) return true;
+  const state = stateIn(part);
+  if (state && !SHARED_CODES.has(state)) return true;
+  if (FOREIGN.test(part.replace(/New Mexico/gi, ""))) return false;
+  return !!state || US_CITIES.test(part);
+}
+
+// Returns the US part of a location such as "London; New York, NY", or null.
+export function usLocation(raw: string): string | null {
+  return (raw || "").split(/[;|\/]| or /).map((p) => p.trim()).find(isUS) || null;
+}
+
 export async function importCompanyJobs(deps: Deps, dryRun = false, list: Source[] = sources) {
   const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[] };
 
@@ -77,6 +106,11 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list: Source
       for (const job of jobs) {
         const jobType = classify(job.title);
         if (!jobType || !job.url) continue;
+        const place = usLocation(job.location);
+        if (!place) {
+          console.log(`Skipped (not recognised as US): ${job.title} - ${job.location}`);
+          continue;
+        }
         const key = prefix + job.id;
         liveKeys.push(key);
 
@@ -86,19 +120,15 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list: Source
 
         if (dryRun) {
           summary.added++;
-          summary.preview.push(`${jobType}: ${job.title} (${source.name}, ${job.location})`);
+          summary.preview.push(`${jobType}: ${job.title} (${source.name}, ${place})`);
           continue;
         }
 
-        const first = job.location.split(/[;|]/)[0].trim();
-        let { city, state, country } = deps.splitLocation(first);
-        const stateCode = STATES[state || ""] || STATES[country || ""];
-        if (stateCode) {
-          if (!state) city = city === country ? null : city;
-          state = stateCode;
-          country = "United States";
-        }
-        if (country === "US" || country === "USA") country = "United States";
+        const state = stateIn(place);
+        const country = "United States";
+        const head = place.split(",")[0].trim();
+        const city = place.includes(",") && !US_WORDS.test(head) && !/remote|hybrid/i.test(head) && !STATE_NAMES.test(head.replace(/^(New York|Washington)$/i, ""))
+          ? head : US_CITIES.test(head) ? head.match(US_CITIES)![0] : null;
         const label = /remote/i.test(job.location) ? "Remote" : /hybrid/i.test(job.location) ? "Hybrid" : "Onsite";
         const category = deps.categorizeTitle(job.title);
 

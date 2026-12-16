@@ -94,8 +94,9 @@ const corsOptions = {
   },
   credentials: true,
 };
-
 const app = express();
+app.set("trust proxy", 1);
+
 
 app.use(cors(corsOptions));
 //app.use(express.json());
@@ -1135,12 +1136,20 @@ const defaultProfilePhotos = [
   "https://res.cloudinary.com/denggbgma/image/upload/v<version>/ypropel-users/default-profile1.png",
 ];
 
-const signupLimiter = rateLimit({
+const signupBurstLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 3, // max 3 sign-up attempts per IP per 15 minutes
+  max: 15, // allows a dorm/classroom of real students on shared Wi-Fi, stops rapid bot loops
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: "Too many sign-up attempts from this IP. Please try again later." },
+  message: { error: "Too many sign-up attempts from this IP. Please try again in 15 minutes." },
+});
+
+const signupDailyLimiter = rateLimit({
+  windowMs: 24 * 60 * 60 * 1000, // 24 hours
+  max: 40, // caps total daily signups per IP so bot farms can't run all day
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Daily sign-up limit reached for this network. Please try again tomorrow." },
 });
 
 const BLOCKED_SIGNUP_EMAIL_DOMAINS = new Set([
@@ -1256,6 +1265,228 @@ function isBotSignupAttempt(req: Request, name: string, email: string): string |
 
   return null;
 }
+//--------------------------------------------------------
+/*async function signupHandler(req: Request, res: Response) {
+  const {
+    name,
+    email,
+    password,
+    title,
+    university,
+    graduation_year,
+    major,
+    experience_level,
+    skills,
+    company,
+    courses_completed,
+    country,
+    birthdate,
+    volunteering_work,
+    projects_completed,
+    photo_url,
+    accountType = "member", // "member" | "employer"
+  } = req.body;
+
+  if (!name || !email || !password || typeof email !== "string" || typeof name !== "string") {
+    return res.status(400).json({ error: "Name, email, and password are required" });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+
+  const botReason = isBotSignupAttempt(req, name, normalizedEmail);
+  if (botReason) {
+    return res.status(400).json({ error: botReason });
+  }
+
+  if (String(password).length < 7) {
+    return res.status(400).json({ error: "Password must be at least 7 characters" });
+  }
+
+  if (!["member", "employer"].includes(accountType)) {
+    return res.status(400).json({ error: "Invalid accountType" });
+  }
+
+  const photoUrlToUse =
+    photo_url && photo_url.trim() !== ""
+      ? photo_url.trim()
+      : accountType === "member"
+      ? defaultProfilePhotos[Math.floor(Math.random() * defaultProfilePhotos.length)]
+      : null;
+
+  const parsedGraduationYear =
+    graduation_year !== undefined && graduation_year !== null && graduation_year !== ""
+      ? Number(graduation_year)
+      : null;
+
+  try {
+    const existingUser = await query("SELECT id FROM users WHERE LOWER(email) = $1", [
+      normalizedEmail,
+    ]);
+    if (existingUser.rows.length > 0) {
+      return res.status(400).json({ error: "Email already registered" });
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const isEmailVerified = false;
+
+    const result = await query(
+      `INSERT INTO users 
+        (name, email, password_hash, title, university, graduation_year, major, experience_level, skills, company,
+         courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
+         account_type, is_email_verified, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18, NOW(), NOW())
+       RETURNING id, name, email, title, university, graduation_year, major, experience_level, skills, company,
+                 courses_completed, country, birthdate, volunteering_work, projects_completed,
+                 photo_url, account_type, is_email_verified, is_admin`,
+      [
+        name.trim(),
+        normalizedEmail,
+        hashedPassword,
+        title || null,
+        university || null,
+        parsedGraduationYear,
+        major || null,
+        experience_level || null,
+        skills || null,
+        company || null,
+        courses_completed || null,
+        country || null,
+        birthdate || null,
+        volunteering_work || null,
+        projects_completed || null,
+        photoUrlToUse,
+        accountType,
+        isEmailVerified,
+      ]
+    );
+
+    const user = result.rows[0];
+
+    const verifyToken = jwt.sign(
+      { userId: user.id, email: user.email, purpose: "verify_email" },
+      JWT_SECRET,
+      { expiresIn: "24h" }
+    );
+
+    const defaultRedirect = accountType === "employer" ? "/CreateCompany" : "/";
+    const redirectPath = resolveSafeRedirect(req.body.redirectTo, defaultRedirect);
+    const verifyUrl = `${FRONTEND_BASE_URL}/verify-email?token=${encodeURIComponent(
+      verifyToken
+    )}&redirect=${encodeURIComponent(redirectPath)}`;
+
+    const safeName = escapeHtml(user.name);
+    let emailSent = true;
+
+    try {
+      if (accountType === "employer") {
+        await sendEmail(
+          user.email,
+          "Confirm your YPropel Employer Account",
+          `
+          <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
+            <h2 style="color:#1e3a8a;">Welcome to YPropel for Employers</h2>
+            <p>Hi ${safeName},</p>
+            <p>Please confirm your work email address to activate your employer account and complete your company profile:</p>
+            <p style="margin:24px 0;">
+              <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
+                Confirm Email &amp; Create Company Profile
+              </a>
+            </p>
+            <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
+          </div>
+          `
+        );
+      } else {
+        await sendEmail(
+          user.email,
+          "Confirm your YPropel Account",
+          `
+          <div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;">
+            <h2 style="color:#1e3a8a;">Welcome to YPropel</h2>
+            <p>Hi ${safeName},</p>
+            <p>Please confirm your email address to activate your YPropel member account:</p>
+            <p style="margin:24px 0;">
+              <a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;">
+                Confirm Email &amp; Complete Registration
+              </a>
+            </p>
+            <p style="font-size:12px;color:#6b7280;">This link expires in 24 hours.</p>
+          </div>
+          `
+        );
+      }
+    } catch (emailErr) {
+      emailSent = false;
+      console.error("Failed to send verification email:", emailErr);
+    }
+
+    return res.status(201).json({
+      requiresEmailVerification: true,
+      emailSent,
+      email: user.email,
+      message: emailSent
+        ? "Verification email sent. Please check your inbox to activate your account."
+        : "Account created, but sending the verification email failed. Please click Resend Confirmation Email.",
+    });
+  } catch (error) {
+    console.error("Error signing up user:", error);
+    res.status(500).json({ error: (error as Error).message || "Unknown error" });
+  }
+} */
+//--------
+async function signinHandler(req: Request, res: Response) {
+  const { email, password } = req.body;
+  if (!email || !password || typeof email !== "string") {
+    return res.status(400).json({ error: "Email and password are required" });
+  }
+
+  try {
+    const normalizedEmail = email.trim().toLowerCase();
+    const result = await query("SELECT * FROM users WHERE LOWER(email) = $1", [
+      normalizedEmail,
+    ]);
+    if (result.rows.length === 0) {
+      return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    const user = result.rows[0];
+
+    const passwordMatch = await bcrypt.compare(password, user.password_hash);
+    if (!passwordMatch) {
+      return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    if (user.is_email_verified === false) {
+      return res.status(403).json({
+        error: "Please verify your email address before signing in.",
+        requiresEmailVerification: true,
+        email: user.email,
+      });
+    }
+
+    const accountType = user.account_type || "member";
+
+    const token = jwt.sign(
+      {
+        userId: user.id,
+        email: user.email,
+        is_admin: user.is_admin,
+        account_type: accountType,
+      },
+      JWT_SECRET,
+      { expiresIn: "7d" }
+    );
+
+    const { password_hash, ...userData } = user;
+    res.json({ user: { ...userData, account_type: accountType }, token });
+  } catch (error) {
+    console.error("Error signing in user:", error);
+    res.status(500).json({ error: (error as Error).message || "Unknown error" });
+  }
+}
+
+// --- Register signup, signin, and email verification routes
+
 //--------------------------------------------------------
 async function signupHandler(req: Request, res: Response) {
   const {
@@ -1424,60 +1655,12 @@ async function signupHandler(req: Request, res: Response) {
     res.status(500).json({ error: (error as Error).message || "Unknown error" });
   }
 }
-//--------
-async function signinHandler(req: Request, res: Response) {
-  const { email, password } = req.body;
-  if (!email || !password || typeof email !== "string") {
-    return res.status(400).json({ error: "Email and password are required" });
-  }
-
-  try {
-    const normalizedEmail = email.trim().toLowerCase();
-    const result = await query("SELECT * FROM users WHERE LOWER(email) = $1", [
-      normalizedEmail,
-    ]);
-    if (result.rows.length === 0) {
-      return res.status(401).json({ error: "Invalid email or password" });
-    }
-
-    const user = result.rows[0];
-
-    const passwordMatch = await bcrypt.compare(password, user.password_hash);
-    if (!passwordMatch) {
-      return res.status(401).json({ error: "Invalid email or password" });
-    }
-
-    if (user.is_email_verified === false) {
-      return res.status(403).json({
-        error: "Please verify your email address before signing in.",
-        requiresEmailVerification: true,
-        email: user.email,
-      });
-    }
-
-    const accountType = user.account_type || "member";
-
-    const token = jwt.sign(
-      {
-        userId: user.id,
-        email: user.email,
-        is_admin: user.is_admin,
-        account_type: accountType,
-      },
-      JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    const { password_hash, ...userData } = user;
-    res.json({ user: { ...userData, account_type: accountType }, token });
-  } catch (error) {
-    console.error("Error signing in user:", error);
-    res.status(500).json({ error: (error as Error).message || "Unknown error" });
-  }
-}
-
-// --- Register signup, signin, and email verification routes
-app.post("/auth/signup", signupLimiter, asyncHandler(signupHandler));
+app.post(
+  "/auth/signup",
+  signupBurstLimiter,
+  signupDailyLimiter,
+  asyncHandler(signupHandler)
+);
 app.post("/auth/signin", asyncHandler(signinHandler));
 
 app.get(

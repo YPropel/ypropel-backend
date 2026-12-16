@@ -27,6 +27,7 @@ import { verifyUnsubscribeToken } from "./utils/unsubscribeTokens";
 import { wrapWithUnsubscribe } from "./src/emailTemplates";
 import { generateUnsubscribeToken } from "./utils/unsubscribeTokens";
 import { getJobRecommendationsForUser } from "./src/services/jobRecommendations";
+import { importCompanyJobs } from "./src/services/companyJobImport";
 const FRONTEND_BASE_URL =
   process.env.FRONTEND_BASE_URL || "https://ypropel.com";
 
@@ -8166,6 +8167,26 @@ app.get(
     console.error("Error checking DB:", err);
   }
 })();
+
+//------------------ Admin: import jobs from company career pages ---------------
+let companyImportRunning = false;
+
+app.post(
+  "/admin/jobs/company-import",
+  authenticateToken,
+  asyncHandler(async (req: any, res: any) => {
+    if (!req.user?.isAdmin) return res.status(403).json({ error: "Admins only" });
+    if (companyImportRunning) return res.status(409).json({ error: "An import is already running." });
+
+    companyImportRunning = true;
+    try {
+      const deps = { query, categorizeTitle, splitLocation, getOrCreateCompanyByName };
+      return res.json(await importCompanyJobs(deps, req.body?.dryRun === true));
+    } finally {
+      companyImportRunning = false;
+    }
+  })
+);
 
 app.listen(port, () => {
   console.log(`Server running on http://localhost:${port}`);

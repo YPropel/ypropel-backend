@@ -1,0 +1,5 @@
+[
+  { "name": "Stripe", "ats": "greenhouse", "token": "stripe" },
+  { "name": "Airbnb", "ats": "greenhouse", "token": "airbnb" },
+  { "name": "Ramp", "ats": "ashby", "token": "ramp" }
+]

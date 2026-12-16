@@ -89,6 +89,21 @@ function isUS(part: string): boolean {
   return !!state || US_CITIES.test(part);
 }
 
+// State of the FIRST city listed, so "San Francisco, New York City" is filed as CA, not NY.
+const CITY_STATES: Record<string, string> = {
+  "New York": "NY", "New York City": "NY", NYC: "NY", "San Francisco": "CA", "South San Francisco": "CA",
+  "Los Angeles": "CA", "San Jose": "CA", "San Diego": "CA", "Palo Alto": "CA", "Mountain View": "CA",
+  "Menlo Park": "CA", Seattle: "WA", Bellevue: "WA", Austin: "TX", Houston: "TX", Dallas: "TX", Boston: "MA",
+  Chicago: "IL", Denver: "CO", Atlanta: "GA", Miami: "FL", Philadelphia: "PA", Phoenix: "AZ", Pittsburgh: "PA",
+};
+
+export function primaryState(place: string): string | null {
+  const [head, next = ""] = place.split(/[,\u2022]/).map((p) => p.trim());
+  if (CODES.has(next)) return next;
+  if (CITY_STATES[head]) return CITY_STATES[head];
+  return stateIn(next) || stateIn(head);
+}
+
 // Returns the US part of a location such as "London; New York, NY", or null.
 export function usLocation(raw: string): string | null {
   return (raw || "").split(/[;|\/]| or /).map((p) => p.trim()).find(isUS) || null;
@@ -124,9 +139,9 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list: Source
           continue;
         }
 
-        const state = stateIn(place);
+        const state = primaryState(place);
         const country = "United States";
-        const head = place.split(",")[0].trim();
+        const head = place.split(/[,\u2022]/)[0].trim();
         const city = place.includes(",") && !US_WORDS.test(head) && !/remote|hybrid/i.test(head) && !STATE_NAMES.test(head.replace(/^(New York|Washington)$/i, ""))
           ? head : US_CITIES.test(head) ? head.match(US_CITIES)![0] : null;
         const label = /remote/i.test(job.location) ? "Remote" : /hybrid/i.test(job.location) ? "Hybrid" : "Onsite";

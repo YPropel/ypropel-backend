@@ -1486,7 +1486,6 @@ async function signinHandler(req: Request, res: Response) {
 }
 
 // --- Register signup, signin, and email verification routes
-
 //--------------------------------------------------------
 async function signupHandler(req: Request, res: Response) {
   const {
@@ -1506,6 +1505,8 @@ async function signupHandler(req: Request, res: Response) {
     volunteering_work,
     projects_completed,
     photo_url,
+    pipelineRole,
+    jobId,
     accountType = "member", // "member" | "employer"
   } = req.body;
 
@@ -1551,15 +1552,26 @@ async function signupHandler(req: Request, res: Response) {
     const hashedPassword = await bcrypt.hash(password, 10);
     const isEmailVerified = false;
 
+    const cleanPipelineRole =
+      accountType === "member" &&
+      typeof pipelineRole === "string" &&
+      pipelineRole.trim()
+        ? pipelineRole.trim().slice(0, 120)
+        : null;
+
+    const initialTargetRoles = cleanPipelineRole ? [cleanPipelineRole] : [];
+    const initialPipelineOptIn = accountType === "member" && Boolean(cleanPipelineRole);
+    const initialOpenToOpportunities = accountType === "member" && Boolean(cleanPipelineRole);
+
     const result = await query(
       `INSERT INTO users 
         (name, email, password_hash, title, university, graduation_year, major, experience_level, skills, company,
          courses_completed, country, birthdate, volunteering_work, projects_completed, photo_url,
-         account_type, is_email_verified, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18, NOW(), NOW())
+         account_type, is_email_verified, pipeline_opt_in, open_to_opportunities, target_roles, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21, NOW(), NOW())
        RETURNING id, name, email, title, university, graduation_year, major, experience_level, skills, company,
                  courses_completed, country, birthdate, volunteering_work, projects_completed,
-                 photo_url, account_type, is_email_verified, is_admin`,
+                 photo_url, account_type, is_email_verified, pipeline_opt_in, open_to_opportunities, target_roles, is_admin`,
       [
         name.trim(),
         normalizedEmail,
@@ -1579,10 +1591,38 @@ async function signupHandler(req: Request, res: Response) {
         photoUrlToUse,
         accountType,
         isEmailVerified,
+        initialPipelineOptIn,
+        initialOpenToOpportunities,
+        initialTargetRoles,
       ]
     );
 
     const user = result.rows[0];
+
+    const parsedJobId = Number(jobId);
+    if (Number.isInteger(parsedJobId) && parsedJobId > 0) {
+      try {
+        const jobRes = await query(
+          "SELECT job_type, category FROM jobs WHERE id = $1 LIMIT 1",
+          [parsedJobId]
+        );
+        if (jobRes.rows.length > 0) {
+          await query(
+            `INSERT INTO job_interest_events (user_id, job_id, job_type, category)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (user_id, job_id) DO NOTHING`,
+            [
+              user.id,
+              parsedJobId,
+              jobRes.rows[0].job_type || null,
+              cleanPipelineRole || jobRes.rows[0].category || null,
+            ]
+          );
+        }
+      } catch (interestErr) {
+        console.error("Failed to seed initial job interest on signup:", interestErr);
+      }
+    }
 
     const verifyToken = jwt.sign(
       { userId: user.id, email: user.email, purpose: "verify_email" },

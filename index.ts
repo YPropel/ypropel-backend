@@ -8408,14 +8408,14 @@ app.post(
         // companies.user_id is required: the admin running the import owns new companies
         getOrCreateCompanyByName: (name: string) => getOrCreateCompanyByName(name, req.user.userId),
       };
-      const mode = req.body?.mode === "hourly" ? "hourly" : "early";
+      const mode = ["hourly", "internship", "entry_level"].includes(req.body?.mode) ? req.body.mode : "early";
       const maxDays = Number(req.body?.maxDays) || undefined;
       // A few companies per request, so long lists do not time out
-      const companies = companiesFor(mode, String(req.body?.group || ""));
+      const companies = companiesFor(mode === "hourly" ? "hourly" : "early", String(req.body?.group || ""));
       const offset = Math.max(0, Number(req.body?.offset) || 0);
-      const next = offset + 3;
-      const summary = await importCompanyJobs(deps, req.body?.dryRun === true, companies.slice(offset, next), mode, maxDays);
-      return res.json({ ...summary, total: companies.length, next: next < companies.length ? next : null });
+      const summary = await importCompanyJobs(deps, req.body?.dryRun === true, companies.slice(offset, offset + 2), mode, maxDays);
+      const next = offset + summary.processed;
+      return res.json({ ...summary, total: companies.length, next: summary.blocked || next < companies.length ? next : null });
     } finally {
       companyImportRunning = false;
     }

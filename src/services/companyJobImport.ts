@@ -2,7 +2,8 @@
 import sources from "./jobSources.json";
 import hourlySources from "./hourlySources.json";
 
-export type Mode = "early" | "hourly";
+// "early" = internships and entry level together; "internship" and "entry_level" import one type each
+export type Mode = "early" | "internship" | "entry_level" | "hourly";
 
 const HOURLY = /\b(part[- ]?time|seasonal|crew|cashier|barista|team member|(sales|store|retail) associate|host(ess)?|server|busser|dishwasher|food runner|stocker|stocking|lifeguard|attendant|guest advocate|sales floor)\b/i;
 const NOT_HOURLY = /\b(manager|supervisor|lead|leader|senior|sr|director|intern|internship|driver|cdl|bartender|nurse|rn|pharmac\w*|therapist|engineer|developer|administrator|security|keyholder|key holder|full[- ]time)\b/i;
@@ -46,7 +47,7 @@ const toText = (html: string) =>
     .replace(/\n{3,}/g, "\n\n").trim();
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-export const pace = { gapMs: 1500, retryMs: 15000 }; // Workday refuses rapid requests (HTTP 429)
+export const pace = { gapMs: 3000, retryMs: 20000 }; // Workday refuses rapid requests (HTTP 429)
 
 async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
   const workday = url.includes(".myworkdayjobs.com");
@@ -78,6 +79,7 @@ export const workdayAge = (text = "") =>
   /today/i.test(text) ? 0 : /yesterday/i.test(text) ? 1 : Number(text.match(/(\d+)\+? days? ago/i)?.[1] ?? NaN);
 
 async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
+  const terms = mode === "hourly" ? HOURLY_TERMS : mode === "internship" ? INTERN_TERMS : mode === "entry_level" ? ENTRY_TERMS : WORKDAY_TERMS;
   if (ats === "greenhouse") {
     const d = await getJson(`https://boards-api.greenhouse.io/v1/boards/${token}/jobs?content=true`);
     return d.jobs.map((j: any) => ({ id: String(j.id), title: j.title, location: j.location?.name || "",
@@ -93,12 +95,14 @@ async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
     return d.jobs.filter((j: any) => j.isListed !== false).map((j: any) => ({ id: j.id, title: j.title,
       location: j.location || "", url: j.jobUrl, description: j.descriptionPlain || "", ageDays: ageFrom(j.publishedAt) }));
   }
-  if (ats === "workday") return fetchWorkday(token, mode === "hourly" ? HOURLY_TERMS : WORKDAY_TERMS);
+  if (ats === "workday") return fetchWorkday(token, terms);
   throw new Error(`Unknown system "${ats}"`);
 }
 
 // Workday token is "tenant/wdN/site", taken from https://tenant.wdN.myworkdayjobs.com/site
 const WORKDAY_TERMS = ["intern", "new grad", "entry level", "junior", "early career", "residency", "trainee"];
+const INTERN_TERMS = ["intern", "internship", "co-op"];
+const ENTRY_TERMS = ["new grad", "entry level", "junior", "early career", "residency", "trainee"];
 const HOURLY_TERMS = ["part time", "seasonal", "cashier"];
 const WORKDAY_PAGES = 3; // 20 jobs per page, per search term
 
@@ -285,7 +289,9 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
   const tooOld = (job: Found) => !!maxDays && !(job.ageDays !== undefined && job.ageDays <= maxDays);
   const companies: Source[] = list || (mode === "hourly" ? hourlySources : sources);
   const rules = mode === "hourly" ? HOURLY_CATEGORIES : CATEGORIES;
-  const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[] };
+  // When only one type is imported, only that type may be hidden as "closed"
+  const onlyType = mode === "internship" || mode === "entry_level" ? mode : null;
+  const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[], processed: 0, blocked: false };
 
   const table: Category[] = (await deps.query(`SELECT name, pillar_slug FROM job_categories`)).rows;
 
@@ -305,6 +311,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
         const jobType = mode === "hourly"
           ? (HOURLY.test(job.title) && !NOT_HOURLY.test(job.title) ? "hourly" : null)
           : classify(job.title);
+        if (jobType && (mode === "internship" || mode === "entry_level") && jobType !== mode) continue;
         if (!jobType || !job.url) continue;
         const key = prefix + job.id;
         // Workday needs one extra request per job, so only new jobs are looked up
@@ -379,20 +386,29 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
       if (!dryRun && !(jobs as any).truncated) {
         const res = await deps.query(
           `UPDATE jobs SET is_active = FALSE
-           WHERE is_active = TRUE AND left(source_job_id, $1) = $2 AND NOT (source_job_id = ANY($3::text[]))`,
-          [prefix.length, prefix, liveKeys]);
+           WHERE is_active = TRUE AND left(source_job_id, $1) = $2 AND NOT (source_job_id = ANY($3::text[]))
+             AND ($4::text IS NULL OR job_type = $4)`,
+          [prefix.length, prefix, liveKeys, onlyType]);
         summary.closed += res.rowCount || 0;
       }
       // Very large sites cannot be read in full, so their imported jobs are hidden after 30 days
       if (!dryRun && (jobs as any).truncated) {
         const old = await deps.query(
           `UPDATE jobs SET is_active = FALSE
-           WHERE is_active = TRUE AND left(source_job_id, $1) = $2 AND expires_at < NOW()`,
-          [prefix.length, prefix]);
+           WHERE is_active = TRUE AND left(source_job_id, $1) = $2 AND expires_at < NOW()
+             AND ($3::text IS NULL OR job_type = $3)`,
+          [prefix.length, prefix, onlyType]);
         summary.closed += old.rowCount || 0;
       }
+      summary.processed++;
     } catch (err: any) {
+      // Workday is refusing requests: stop here and do not count this company, so a later run retries it
+      if (/HTTP 429/.test(err.message)) {
+        summary.blocked = true;
+        break;
+      }
       summary.failed.push(`${source.name}: ${err.message}`);
+      summary.processed++;
     }
   }
   return summary;

@@ -8408,7 +8408,8 @@ app.post(
         // companies.user_id is required: the admin running the import owns new companies
         getOrCreateCompanyByName: (name: string) => getOrCreateCompanyByName(name, req.user.userId),
       };
-      return res.json(await importCompanyJobs(deps, req.body?.dryRun === true));
+      const mode = req.body?.mode === "hourly" ? "hourly" : "early";
+      return res.json(await importCompanyJobs(deps, req.body?.dryRun === true, undefined, mode));
     } finally {
       companyImportRunning = false;
     }

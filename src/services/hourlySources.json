@@ -1,0 +1,11 @@
+[
+  {"name": "Target", "ats": "workday", "token": "target/wd5/targetcareers"},
+  {"name": "Walmart", "ats": "workday", "token": "walmart/wd5/WalmartExternal"},
+  {"name": "Kohl's", "ats": "workday", "token": "kohls/wd1/kohlscareers"},
+  {"name": "Ace Hardware", "ats": "workday", "token": "acehardware/wd1/ARG_External"},
+  {"name": "J.Crew", "ats": "workday", "token": "jcrew/wd1/JCrewCareers"},
+  {"name": "Aritzia", "ats": "workday", "token": "aritzia/wd3/External"},
+  {"name": "CVS Health", "ats": "workday", "token": "cvshealth/wd1/CVS_Health_Careers"},
+  {"name": "Gordon Food Service", "ats": "workday", "token": "gfs/wd5/usjobs-gen-gfs"},
+  {"name": "Goodwill of Central Indiana", "ats": "workday", "token": "gici/wd5/Careers"}
+]

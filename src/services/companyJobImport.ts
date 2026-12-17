@@ -1,5 +1,22 @@
 // Admin-run import of internships and entry-level jobs from public company career feeds.
 import sources from "./jobSources.json";
+import hourlySources from "./hourlySources.json";
+
+export type Mode = "early" | "hourly";
+
+const HOURLY = /\b(part[- ]?time|seasonal|crew|cashier|barista|team member|(sales|store|retail) associate|host(ess)?|server|busser|dishwasher|food runner|stocker|stocking|lifeguard|attendant|guest advocate|sales floor)\b/i;
+const NOT_HOURLY = /\b(manager|supervisor|lead|leader|senior|sr|director|intern|internship|driver|cdl|bartender|nurse|rn|pharmac\w*|therapist|engineer|developer|administrator|security|keyholder|key holder|full[- ]time)\b/i;
+// Roles that state an adult minimum age are left out of the hourly import
+const ADULTS_ONLY = /\b(at least|minimum( age)?( of)?|must be)\s*(18|19|21)\b|\b(18|21)\s*(\+|years of age|years or older|or older)/i;
+const rejected = new Set<string>(); // adults-only jobs already checked since the server started
+const MAX_LOOKUPS = 100; // new Workday jobs read per company per run
+
+const HOURLY_CATEGORIES: [RegExp, ...string[]][] = [
+  [/\b(crew|barista|host(ess)?|server|busser|dishwasher|food|kitchen|cook)\b/i, "Food Service"],
+  [/\b(stocker|stocking|warehouse|fulfillment|unloader|package)\b/i, "Warehouse & Fulfillment", "Retail"],
+  [/\b(cashier|sales|store|retail|guest advocate|merchandise|team member)\b/i, "Retail"],
+  [/\b(lifeguard|recreation)\b/i, "Events & Recreation"],
+];
 
 type Deps = {
   query: (text: string, params?: any[]) => Promise<any>;
@@ -8,10 +25,10 @@ type Deps = {
   getOrCreateCompanyByName: (name: string, ownerUserId: number | null) => Promise<{ id: number | null }>;
 };
 type Source = { name: string; ats: string; token: string };
-type Found = { id: string; title: string; location: string; url: string; description: string };
+type Found = { id: string; title: string; location: string; url: string; description: string; details?: () => Promise<{ location: string; description: string }> };
 
 const INTERN = /\b(intern|interns|internship|co-?op)\b/i;
-const ENTRY = /\b(entry[- ]level|new grad(uate)?|graduate program|junior|jr\.?|apprentice(ship)?|early career)(?!\w)/i;
+const ENTRY = /\b(entry[- ]level|new grad(uate)?|graduate program|junior|jr\.?|apprentice(ship)?|early career|trainee|nurse resident|nurse residency|residency program)(?!\w)/i;
 const SENIOR = /\b(senior|sr|staff|principal|lead|director|head|manager|vp|II|III|IV)\b/i;
 
 export function classify(title: string): "internship" | "entry_level" | null {
@@ -28,16 +45,19 @@ const toText = (html: string) =>
   decode(decode(html || "").replace(/<\/(p|li|h\d|div)>|<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
     .replace(/\n{3,}/g, "\n\n").trim();
 
-async function getJson(url: string): Promise<any> {
+async function getJson(url: string, body?: object): Promise<any> {
   const res = await fetch(url, {
-    headers: { "User-Agent": "YpropelJobBot/1.0 (+https://www.ypropel.com)" },
+    method: body ? "POST" : "GET",
+    body: body ? JSON.stringify(body) : undefined,
+    headers: { "User-Agent": "YpropelJobBot/1.0 (+https://www.ypropel.com)", Accept: "application/json",
+      "Content-Type": "application/json" },
     signal: AbortSignal.timeout(30000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
-async function fetchJobs({ ats, token }: Source): Promise<Found[]> {
+async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
   if (ats === "greenhouse") {
     const d = await getJson(`https://boards-api.greenhouse.io/v1/boards/${token}/jobs?content=true`);
     return d.jobs.map((j: any) => ({ id: String(j.id), title: j.title, location: j.location?.name || "",
@@ -53,7 +73,124 @@ async function fetchJobs({ ats, token }: Source): Promise<Found[]> {
     return d.jobs.filter((j: any) => j.isListed !== false).map((j: any) => ({ id: j.id, title: j.title,
       location: j.location || "", url: j.jobUrl, description: j.descriptionPlain || "" }));
   }
+  if (ats === "workday") return fetchWorkday(token, mode === "hourly" ? HOURLY_TERMS : WORKDAY_TERMS);
   throw new Error(`Unknown system "${ats}"`);
+}
+
+// Workday token is "tenant/wdN/site", taken from https://tenant.wdN.myworkdayjobs.com/site
+const WORKDAY_TERMS = ["intern", "new grad", "entry level", "junior", "early career", "residency", "trainee"];
+const HOURLY_TERMS = ["part time", "seasonal", "cashier", "crew", "team member", "sales associate", "barista"];
+const WORKDAY_PAGES = 25; // 20 jobs per page, per search term
+
+async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
+  const [tenant, wd, site] = token.split("/");
+  const host = `https://${tenant}.${wd}.myworkdayjobs.com`;
+  const api = `${host}/wday/cxs/${tenant}/${site}`;
+  const found = new Map<string, Found>();
+  let truncated = false;
+
+  for (const searchText of terms) {
+    for (let page = 0; ; page++) {
+      if (page === WORKDAY_PAGES) { truncated = true; break; }
+      const d = await getJson(`${api}/jobs`, { appliedFacets: {}, limit: 20, offset: page * 20, searchText });
+      for (const j of d.jobPostings || []) {
+        if (!j.externalPath) continue;
+        found.set(j.externalPath, {
+          id: j.externalPath, title: j.title, location: j.locationsText || "",
+          url: `${host}/${site}${j.externalPath}`, description: "",
+          details: async () => {
+            const info = (await getJson(`${api}${j.externalPath}`)).jobPostingInfo;
+            const country: string = info.country?.descriptor || "";
+            const location = /United States/i.test(country) ? `${info.location}, United States`
+              : country ? `${info.location}, ${country}` : info.location;
+            // A job whose main location is abroad is skipped
+            return { location: country && !/United States/i.test(country) ? "" : location,
+              description: toText(info.jobDescription) };
+          },
+        });
+      }
+      if ((d.jobPostings || []).length < 20) break;
+    }
+  }
+  const list = [...found.values()];
+  // If we could not read every result, do not treat missing jobs as closed
+  return Object.assign(list, { truncated });
+}
+
+// Each rule lists category names to try, in order. Only names found in job_categories are used.
+// The first matching rule wins, so specific rules come before broad ones.
+const CATEGORIES: [RegExp, ...string[]][] = [
+  [/\bresearch assistant\b/i, "Research Assistant", "Research"],
+  [/\b(product manag\w*|product manager)\b/i, "Product Management"],
+  [/\b(project|program) (manag\w*|coordinator)\b/i, "Project Management"],
+  [/\b(supply chain|logistics)\b/i, "Supply Chain & Logistics", "Operations"],
+  [/\bprocurement\b/i, "Procurement"],
+  [/\bpublic health\b/i, "Public Health", "Health"],
+  [/\bpublic relations\b/i, "Public Relations"],
+  [/\bsocial media\b/i, "Social Media", "Digital Marketing"],
+  [/\b(social work\w*|social services|case manage\w*)\b/i, "Social Services"],
+  [/\b(ux|ui|user experience)\b/i, "UX / UI Design", "Design"],
+  [/\b(web|mobile|ios|android|front[- ]?end) (developer|engineer\w*)\b/i, "Web & Mobile Development", "Software Engineering"],
+  [/\b(quality assurance|qa|test engineer)\b/i, "Quality Assurance & Testing"],
+  [/\bquantitative\b/i, "Quantitative & Statistical Analysis"],
+  [/\b(customer success)\b/i, "Customer Success"],
+  [/\b(customer (service|support|experience))\b/i, "Customer Service"],
+  [/\b(consulting|consultant)\b/i, "Consulting"],
+  [/\b(business analyst|business analysis)\b/i, "Business Analysis"],
+  [/\b(teacher|teaching)\b/i, "Teaching"],
+  [/\b(machine learning|ml engineer|deep learning)\b/i, "Machine Learning Engineering", "Artificial Intelligence"],
+  [/\b(ai|artificial intelligence|llm|genai)\b/i, "Artificial Intelligence"],
+  [/\bdata scien(ce|tist)/i, "Data Science"],
+  [/\bdata engineer/i, "Data Engineering"],
+  [/\bbusiness intelligence\b/i, "Business Intelligence"],
+  [/\b(data|analytics)\b/i, "Data Analysis", "Data / Analytics"],
+  [/\btax\b/i, "Tax Services", "Accounting"],
+  [/\b(audit\w*|assurance)\b/i, "Audit and Assurance", "Accounting"],
+  [/\b(accounting|accountant|accounts (payable|receivable)|tax|bookkeep\w*|cpa)\b/i, "Accounting"],
+  [/\b(nurse|nursing|rn|lpn)\b/i, "Nursing", "Health"],
+  [/\b(pharmacy|pharmacist)\b/i, "Pharmacy", "Health"],
+  [/\b(physical|occupational) therap/i, "Physical & Occupational Therapy", "Health"],
+  [/\bdental\b/i, "Dental & Allied Health", "Health"],
+  [/psycholog|psychiatr|behaviou?ral/i,
+    "Psychology", "Therapy & Counseling", "Health"],
+  [/counsel(or|ing)|therapist|mental health/i, "Therapy & Counseling", "Psychology"],
+  [/\b(medical|clinical|patient|radiolog\w*|physician)\b/i, "Medical", "Health"],
+  [/\b(health|healthcare|care)\b/i, "Health"],
+  [/\b(hr|human resources|people operations)\b/i, "Human Resources"],
+  [/\b(recruit\w*|talent)\b/i, "Recruiting & Talent Acquisition", "Human Resources"],
+  [/\b(digital marketing|seo|social media)\b/i, "Digital Marketing", "Marketing"],
+  [/\b(marketing|brand|growth|advertising)\b/i, "Marketing"],
+  [/\b(journalis\w*|editorial|news|media)\b/i, "Journalism & Media"],
+  [/\b(communications?|public relations)\b/i, "Communication"],
+  [/\bcontent\b/i, "Digital Content"],
+  [/\b(video|animation)\b/i, "Animation & Video"],
+  [/\bmechanical\b/i, "Mechanical Engineering", "Engineering"],
+  [/\belectrical\b/i, "Electrical Engineering", "Engineering"],
+  [/\b(civil|structural)\b/i, "Civil & Structural Engineering", "Engineering"],
+  [/\bhardware\b/i, "Hardware Engineering", "Engineering"],
+  [/\b(software|developer)\b/i, "Software Engineering", "Information Technology"],
+  [/\b(cyber\w*|security engineer|information security)\b/i, "Cyber Security"],
+  [/\b(finance|financial|treasury)\b/i, "Finance"],
+  [/\b(legal|law|paralegal)\b/i, "Legal"],
+  [/\bcompliance\b/i, "Compliance"],
+  [/\b(sales|business development)\b/i, "Sales", "Client Relations"],
+  [/\bgraphic\b/i, "Graphic Design", "Design"],
+  [/\b(design\w*|ux|ui)\b/i, "Design"],
+  [/\boperations\b/i, "Operations"],
+  [/\b(engineer(ing)?)\b/i, "Engineering"],
+  [/\b(research|lab|laboratory|biolog\w*)\b/i, "Research", "Biotech & Lab Science"],
+];
+
+type Category = { name: string; pillar_slug: string | null };
+
+export function categorize(title: string, table: Category[], rules = CATEGORIES): Category {
+  const find = (name: string) => table.find((c) => c.name.toLowerCase() === name.toLowerCase());
+  for (const [pattern, ...names] of rules) {
+    if (!pattern.test(title)) continue;
+    const match = names.map(find).find(Boolean);
+    if (match) return match;
+  }
+  return find("General") || { name: "General", pillar_slug: null };
 }
 
 const STATES: Record<string, string> = Object.fromEntries(
@@ -74,6 +211,8 @@ const SHARED_CODES = new Set(["CA", "IN", "DE", "CO", "ID", "IL", "MA"]); // als
 const STATE_NAMES = new RegExp(`\\b(${Object.keys(STATES).join("|")})\\b`, "i");
 
 function stateIn(part: string): string | null {
+  const dashed = part.match(/\bUSA?\s*-\s*([A-Z]{2})\b/)?.[1];
+  if (dashed && CODES.has(dashed)) return dashed;
   const code = [...part.matchAll(/,\s*([A-Z]{2})\b/g)].map((m) => m[1]).find((c) => CODES.has(c));
   if (code) return code;
   const name = part.match(STATE_NAMES)?.[1].toLowerCase();
@@ -109,25 +248,63 @@ export function usLocation(raw: string): string | null {
   return (raw || "").split(/[;|\/]| or /).map((p) => p.trim()).find(isUS) || null;
 }
 
-export async function importCompanyJobs(deps: Deps, dryRun = false, list: Source[] = sources) {
+export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Source[], mode: Mode = "early") {
+  const companies: Source[] = list || (mode === "hourly" ? hourlySources : sources);
+  const rules = mode === "hourly" ? HOURLY_CATEGORIES : CATEGORIES;
   const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[] };
 
-  for (const source of list) {
+  const table: Category[] = (await deps.query(`SELECT name, pillar_slug FROM job_categories`)).rows;
+
+  const refreshCategory = (key: string, c: Category) =>
+    deps.query(`UPDATE jobs SET category = $2, categories = $3, pillar_slug = $4 WHERE source_job_id = $1`,
+      [key, c.name, [c.name], c.pillar_slug]);
+
+  for (const source of companies) {
     try {
-      const jobs = await fetchJobs(source);
-      const prefix = `bot:${source.ats}:${source.token}:`;
+      const jobs = await fetchJobs(source, mode);
+      let lookups = 0;
+      // Separate prefixes, so running one import never hides the other one's jobs
+      const prefix = `${mode === "hourly" ? "bot-hourly" : "bot"}:${source.ats}:${source.token}:`;
       const liveKeys: string[] = [];
 
       for (const job of jobs) {
-        const jobType = classify(job.title);
+        const jobType = mode === "hourly"
+          ? (HOURLY.test(job.title) && !NOT_HOURLY.test(job.title) ? "hourly" : null)
+          : classify(job.title);
         if (!jobType || !job.url) continue;
+        const key = prefix + job.id;
+        // Workday needs one extra request per job, so only new jobs are looked up
+        if (job.details) {
+          const saved = await deps.query(
+            `SELECT 1 FROM jobs WHERE source_job_id = $1 OR apply_url = $2 LIMIT 1`, [key, job.url]);
+          if (saved.rows.length) {
+            liveKeys.push(key);
+            if (!dryRun) await refreshCategory(key, categorize(job.title, table, rules));
+            continue;
+          }
+          if (rejected.has(key) || lookups >= MAX_LOOKUPS) continue;
+          lookups++;
+          try {
+            Object.assign(job, await job.details());
+          } catch (err: any) {
+            console.warn(`Could not read ${job.title} (${source.name}): ${err.message}`);
+            continue;
+          }
+        }
         const place = usLocation(job.location);
         if (!place) {
           console.log(`Skipped (not recognised as US): ${job.title} - ${job.location}`);
           continue;
         }
-        const key = prefix + job.id;
+        if (mode === "hourly" && ADULTS_ONLY.test(job.description)) {
+          rejected.add(key);
+          continue;
+        }
         liveKeys.push(key);
+        const category = categorize(job.title, table, rules);
+
+        // Jobs imported earlier get the current category and pillar
+        if (!dryRun) await refreshCategory(key, category);
 
         const exists = await deps.query(
           `SELECT 1 FROM jobs WHERE source_job_id = $1 OR apply_url = $2 LIMIT 1`, [key, job.url]);
@@ -135,17 +312,17 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list: Source
 
         if (dryRun) {
           summary.added++;
-          summary.preview.push(`${jobType}: ${job.title} (${source.name}, ${place})`);
+          summary.preview.push(`${jobType}: ${job.title} [${category.name}] (${source.name}, ${place})`);
           continue;
         }
 
-        const state = primaryState(place);
+        // Store sites often give "Stevens Point (0982)" and put the state in the title
+        const state = primaryState(place) || primaryState(job.title.match(/\(([^)]+)\)\s*$/)?.[1] || "");
         const country = "United States";
-        const head = place.split(/[,\u2022]/)[0].trim();
+        const head = place.split(/[,\u2022]/)[0].replace(/\(\d+\)/g, "").trim();
         const city = place.includes(",") && !US_WORDS.test(head) && !/remote|hybrid/i.test(head) && !STATE_NAMES.test(head.replace(/^(New York|Washington)$/i, ""))
           ? head : US_CITIES.test(head) ? head.match(US_CITIES)![0] : null;
         const label = /remote/i.test(job.location) ? "Remote" : /hybrid/i.test(job.location) ? "Hybrid" : "Onsite";
-        const category = deps.categorizeTitle(job.title);
 
         let companyId: number | null = null;
         try {
@@ -157,20 +334,28 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list: Source
         await deps.query(
           `INSERT INTO jobs
             (title, description, category, categories, company, location, apply_url, posted_at, is_active,
-             expires_at, job_type, country, state, city, source_job_id, status, company_id, plan_type, is_featured)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),TRUE,NOW() + INTERVAL '30 days',$8,$9,$10,$11,$12,'published',$13,'free',FALSE)`,
-          [job.title, job.description, category, [category], source.name, label, job.url,
-           jobType, country, state, city, key, companyId]);
+             expires_at, job_type, country, state, city, source_job_id, status, company_id, plan_type, is_featured, pillar_slug)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),TRUE,NOW() + INTERVAL '30 days',$8,$9,$10,$11,$12,'published',$13,'free',FALSE,$14)`,
+          [job.title, job.description, category.name, [category.name], source.name, label, job.url,
+           jobType, country, state, city, key, companyId, category.pillar_slug]);
         summary.added++;
       }
 
       // Hide jobs the company has removed. Only reached if its feed loaded successfully.
-      if (!dryRun) {
+      if (!dryRun && !(jobs as any).truncated) {
         const res = await deps.query(
           `UPDATE jobs SET is_active = FALSE
            WHERE is_active = TRUE AND left(source_job_id, $1) = $2 AND NOT (source_job_id = ANY($3::text[]))`,
           [prefix.length, prefix, liveKeys]);
         summary.closed += res.rowCount || 0;
+      }
+      // Very large sites cannot be read in full, so their imported jobs are hidden after 30 days
+      if (!dryRun && (jobs as any).truncated) {
+        const old = await deps.query(
+          `UPDATE jobs SET is_active = FALSE
+           WHERE is_active = TRUE AND left(source_job_id, $1) = $2 AND expires_at < NOW()`,
+          [prefix.length, prefix]);
+        summary.closed += old.rowCount || 0;
       }
     } catch (err: any) {
       summary.failed.push(`${source.name}: ${err.message}`);

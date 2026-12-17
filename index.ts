@@ -8415,7 +8415,7 @@ app.post(
       const offset = Math.max(0, Number(req.body?.offset) || 0);
       const summary = await importCompanyJobs(deps, req.body?.dryRun === true, companies.slice(offset, offset + 2), mode, maxDays);
       const next = offset + summary.processed;
-      return res.json({ ...summary, total: companies.length, next: summary.blocked || next < companies.length ? next : null });
+      return res.json({ ...summary, total: companies.length, next: next < companies.length ? next : null });
     } finally {
       companyImportRunning = false;
     }

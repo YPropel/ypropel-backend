@@ -47,6 +47,8 @@ const toText = (html: string) =>
     .replace(/\n{3,}/g, "\n\n").trim();
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// When Workday answers HTTP 429, its companies are skipped for an hour so the other systems still run
+export const workday = { pausedUntil: 0 };
 export const pace = { gapMs: 3000, retryMs: 20000 }; // Workday refuses rapid requests (HTTP 429)
 
 async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
@@ -291,7 +293,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
   const rules = mode === "hourly" ? HOURLY_CATEGORIES : CATEGORIES;
   // When only one type is imported, only that type may be hidden as "closed"
   const onlyType = mode === "internship" || mode === "entry_level" ? mode : null;
-  const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[], processed: 0, blocked: false };
+  const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[], processed: 0, skippedWorkday: 0 };
 
   const table: Category[] = (await deps.query(`SELECT name, pillar_slug FROM job_categories`)).rows;
 
@@ -300,6 +302,11 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
       [key, c.name, [c.name], c.pillar_slug]);
 
   for (const source of companies) {
+    if (source.ats === "workday" && Date.now() < workday.pausedUntil) {
+      summary.skippedWorkday++;
+      summary.processed++;
+      continue;
+    }
     try {
       const jobs = await fetchJobs(source, mode);
       let lookups = 0;
@@ -402,10 +409,11 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
       }
       summary.processed++;
     } catch (err: any) {
-      // Workday is refusing requests: stop here and do not count this company, so a later run retries it
-      if (/HTTP 429/.test(err.message)) {
-        summary.blocked = true;
-        break;
+      if (source.ats === "workday" && /HTTP 429/.test(err.message)) {
+        workday.pausedUntil = Date.now() + 60 * 60 * 1000;
+        summary.skippedWorkday++;
+        summary.processed++;
+        continue;
       }
       summary.failed.push(`${source.name}: ${err.message}`);
       summary.processed++;

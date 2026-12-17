@@ -8409,7 +8409,8 @@ app.post(
         getOrCreateCompanyByName: (name: string) => getOrCreateCompanyByName(name, req.user.userId),
       };
       const mode = req.body?.mode === "hourly" ? "hourly" : "early";
-      return res.json(await importCompanyJobs(deps, req.body?.dryRun === true, undefined, mode));
+      const maxDays = Number(req.body?.maxDays) || undefined;
+      return res.json(await importCompanyJobs(deps, req.body?.dryRun === true, undefined, mode, maxDays));
     } finally {
       companyImportRunning = false;
     }

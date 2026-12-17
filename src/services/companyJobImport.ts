@@ -25,7 +25,7 @@ type Deps = {
   getOrCreateCompanyByName: (name: string, ownerUserId: number | null) => Promise<{ id: number | null }>;
 };
 type Source = { name: string; ats: string; token: string };
-type Found = { id: string; title: string; location: string; url: string; description: string; details?: () => Promise<{ location: string; description: string }> };
+type Found = { id: string; title: string; location: string; url: string; description: string; ageDays?: number; details?: () => Promise<{ location: string; description: string }> };
 
 const INTERN = /\b(intern|interns|internship|co-?op)\b/i;
 const ENTRY = /\b(entry[- ]level|new grad(uate)?|graduate program|junior|jr\.?|apprentice(ship)?|early career|trainee|nurse resident|nurse residency|residency program)(?!\w)/i;
@@ -68,21 +68,30 @@ async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
   return res.json();
 }
 
+// How many days ago a job was posted. Undefined if the feed does not say.
+const ageFrom = (date?: string | number) => {
+  const time = date ? new Date(date).getTime() : NaN;
+  return Number.isNaN(time) ? undefined : (Date.now() - time) / 86400000;
+};
+// Workday only gives text such as "Posted Today" or "Posted 3 Days Ago"
+export const workdayAge = (text = "") =>
+  /today/i.test(text) ? 0 : /yesterday/i.test(text) ? 1 : Number(text.match(/(\d+)\+? days? ago/i)?.[1] ?? NaN);
+
 async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
   if (ats === "greenhouse") {
     const d = await getJson(`https://boards-api.greenhouse.io/v1/boards/${token}/jobs?content=true`);
     return d.jobs.map((j: any) => ({ id: String(j.id), title: j.title, location: j.location?.name || "",
-      url: j.absolute_url, description: toText(j.content) }));
+      url: j.absolute_url, description: toText(j.content), ageDays: ageFrom(j.first_published) }));
   }
   if (ats === "lever") {
     const d = await getJson(`https://api.lever.co/v0/postings/${token}?mode=json`);
     return d.map((j: any) => ({ id: j.id, title: j.text, location: j.categories?.location || "",
-      url: j.hostedUrl, description: j.descriptionPlain || "" }));
+      url: j.hostedUrl, description: j.descriptionPlain || "", ageDays: ageFrom(j.createdAt) }));
   }
   if (ats === "ashby") {
     const d = await getJson(`https://api.ashbyhq.com/posting-api/job-board/${token}`);
     return d.jobs.filter((j: any) => j.isListed !== false).map((j: any) => ({ id: j.id, title: j.title,
-      location: j.location || "", url: j.jobUrl, description: j.descriptionPlain || "" }));
+      location: j.location || "", url: j.jobUrl, description: j.descriptionPlain || "", ageDays: ageFrom(j.publishedAt) }));
   }
   if (ats === "workday") return fetchWorkday(token, mode === "hourly" ? HOURLY_TERMS : WORKDAY_TERMS);
   throw new Error(`Unknown system "${ats}"`);
@@ -115,7 +124,7 @@ async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
         if (!j.externalPath) continue;
         found.set(j.externalPath, {
           id: j.externalPath, title: j.title, location: j.locationsText || "",
-          url: `${host}/${site}${j.externalPath}`, description: "",
+          url: `${host}/${site}${j.externalPath}`, description: "", ageDays: workdayAge(j.postedOn),
           details: async () => {
             const info = (await getJson(`${api}${j.externalPath}`)).jobPostingInfo;
             const country: string = info.country?.descriptor || "";
@@ -266,7 +275,9 @@ export function usLocation(raw: string): string | null {
   return (raw || "").split(/[;|\/]| or /).map((p) => p.trim()).find(isUS) || null;
 }
 
-export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Source[], mode: Mode = "early") {
+export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Source[], mode: Mode = "early", maxDays?: number) {
+  // With a day limit, jobs with no posting date are left out
+  const tooOld = (job: Found) => !!maxDays && !(job.ageDays !== undefined && job.ageDays <= maxDays);
   const companies: Source[] = list || (mode === "hourly" ? hourlySources : sources);
   const rules = mode === "hourly" ? HOURLY_CATEGORIES : CATEGORIES;
   const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[] };
@@ -300,7 +311,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
             if (!dryRun) await refreshCategory(key, categorize(job.title, table, rules));
             continue;
           }
-          if (rejected.has(key) || lookups >= (dryRun ? 5 : MAX_LOOKUPS)) continue;
+          if (tooOld(job) || rejected.has(key) || lookups >= (dryRun ? 5 : MAX_LOOKUPS)) continue;
           lookups++;
           try {
             Object.assign(job, await job.details());
@@ -326,7 +337,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
 
         const exists = await deps.query(
           `SELECT 1 FROM jobs WHERE source_job_id = $1 OR apply_url = $2 LIMIT 1`, [key, job.url]);
-        if (exists.rows.length) continue;
+        if (exists.rows.length || tooOld(job)) continue;
 
         if (dryRun) {
           summary.added++;

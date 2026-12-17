@@ -24,7 +24,7 @@ type Deps = {
   splitLocation: (raw: string) => { city: string | null; state: string | null; country: string | null };
   getOrCreateCompanyByName: (name: string, ownerUserId: number | null) => Promise<{ id: number | null }>;
 };
-type Source = { name: string; ats: string; token: string };
+type Source = { name: string; ats: string; token: string; group?: string };
 type Found = { id: string; title: string; location: string; url: string; description: string; ageDays?: number; details?: () => Promise<{ location: string; description: string }> };
 
 const INTERN = /\b(intern|interns|internship|co-?op)\b/i;
@@ -273,6 +273,11 @@ export function primaryState(place: string): string | null {
 // Returns the US part of a location such as "London; New York, NY", or null.
 export function usLocation(raw: string): string | null {
   return (raw || "").split(/[;|\/]| or /).map((p) => p.trim()).find(isUS) || null;
+}
+
+export function companiesFor(mode: Mode, group?: string): Source[] {
+  const all: Source[] = mode === "hourly" ? hourlySources : sources;
+  return group ? all.filter((c) => c.group === group) : all;
 }
 
 export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Source[], mode: Mode = "early", maxDays?: number) {

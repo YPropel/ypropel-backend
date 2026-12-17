@@ -27,7 +27,7 @@ import { verifyUnsubscribeToken } from "./utils/unsubscribeTokens";
 import { wrapWithUnsubscribe } from "./src/emailTemplates";
 import { generateUnsubscribeToken } from "./utils/unsubscribeTokens";
 import { getJobRecommendationsForUser } from "./src/services/jobRecommendations";
-import { importCompanyJobs } from "./src/services/companyJobImport";
+import { importCompanyJobs, companiesFor } from "./src/services/companyJobImport";
 const FRONTEND_BASE_URL =
   process.env.FRONTEND_BASE_URL || "https://ypropel.com";
 
@@ -8410,7 +8410,12 @@ app.post(
       };
       const mode = req.body?.mode === "hourly" ? "hourly" : "early";
       const maxDays = Number(req.body?.maxDays) || undefined;
-      return res.json(await importCompanyJobs(deps, req.body?.dryRun === true, undefined, mode, maxDays));
+      // A few companies per request, so long lists do not time out
+      const companies = companiesFor(mode, String(req.body?.group || ""));
+      const offset = Math.max(0, Number(req.body?.offset) || 0);
+      const next = offset + 3;
+      const summary = await importCompanyJobs(deps, req.body?.dryRun === true, companies.slice(offset, next), mode, maxDays);
+      return res.json({ ...summary, total: companies.length, next: next < companies.length ? next : null });
     } finally {
       companyImportRunning = false;
     }

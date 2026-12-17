@@ -150,80 +150,151 @@ async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
   return Object.assign(list, { truncated });
 }
 
-// Each rule lists category names to try, in order. Only names found in job_categories are used.
-// The first matching rule wins, so specific rules come before broad ones.
+// Each rule lists category names to try, in order; the first one found in job_categories is used.
+// Every rule that matches the title adds a category (up to MAX_CATEGORIES). The first one is the main category.
+const MAX_CATEGORIES = 3;
 const CATEGORIES: [RegExp, ...string[]][] = [
-  [/\bresearch assistant\b/i, "Research Assistant", "Research"],
-  [/\b(product manag\w*|product manager)\b/i, "Product Management"],
-  [/\b(project|program) (manag\w*|coordinator)\b/i, "Project Management"],
-  [/\b(supply chain|logistics)\b/i, "Supply Chain & Logistics", "Operations"],
-  [/\bprocurement\b/i, "Procurement"],
-  [/\bpublic health\b/i, "Public Health", "Health"],
-  [/\bpublic relations\b/i, "Public Relations"],
-  [/\bsocial media\b/i, "Social Media", "Digital Marketing"],
-  [/\b(social work\w*|social services|case manage\w*)\b/i, "Social Services"],
-  [/\b(ux|ui|user experience)\b/i, "UX / UI Design", "Design"],
-  [/\b(web|mobile|ios|android|front[- ]?end) (developer|engineer\w*)\b/i, "Web & Mobile Development", "Software Engineering"],
-  [/\b(quality assurance|qa|test engineer)\b/i, "Quality Assurance & Testing"],
-  [/\bquantitative\b/i, "Quantitative & Statistical Analysis"],
-  [/\b(customer success)\b/i, "Customer Success"],
-  [/\b(customer (service|support|experience))\b/i, "Customer Service"],
-  [/\b(consulting|consultant)\b/i, "Consulting"],
-  [/\b(business analyst|business analysis)\b/i, "Business Analysis"],
-  [/\b(teacher|teaching)\b/i, "Teaching"],
   [/\b(machine learning|ml engineer|deep learning)\b/i, "Machine Learning Engineering", "Artificial Intelligence"],
   [/\b(ai|artificial intelligence|llm|genai)\b/i, "Artificial Intelligence"],
   [/\bdata scien(ce|tist)/i, "Data Science"],
   [/\bdata engineer/i, "Data Engineering"],
   [/\bbusiness intelligence\b/i, "Business Intelligence"],
+  [/\bmarketing (analy\w*|insights)\b/i, "Marketing Analysis"],
   [/\b(data|analytics)\b/i, "Data Analysis", "Data / Analytics"],
+  [/\bquantitative\b/i, "Quantitative & Statistical Analysis"],
+  [/\bactuar\w*/i, "Actuarial Science"],
   [/\btax\b/i, "Tax Services", "Accounting"],
   [/\b(audit\w*|assurance)\b/i, "Audit and Assurance", "Accounting"],
-  [/\b(accounting|accountant|accounts (payable|receivable)|tax|bookkeep\w*|cpa)\b/i, "Accounting"],
+  [/\b(accounting|accountant|accounts (payable|receivable)|bookkeep\w*|cpa)\b/i, "Accounting"],
+  [/\b(banking|banker|bank teller|teller)\b/i, "Banking"],
+  [/\b(insurance|underwrit\w*|claims)\b/i, "Insurance"],
+  [/\b(wealth|investment|portfolio|asset management|private equity|equity research)\b/i, "Wealth & Investment Management", "Finance"],
+  [/\b(finance|financial|treasury)\b/i, "Finance"],
+  [/\b(real estate|leasing|property management)\b/i, "Real Estate"],
+  [/\beconom\w*/i, "Economics"],
   [/\b(nurse|nursing|rn|lpn)\b/i, "Nursing", "Health"],
   [/\b(pharmacy|pharmacist)\b/i, "Pharmacy", "Health"],
   [/\b(physical|occupational) therap/i, "Physical & Occupational Therapy", "Health"],
   [/\bdental\b/i, "Dental & Allied Health", "Health"],
-  [/psycholog|psychiatr|behaviou?ral/i,
-    "Psychology", "Therapy & Counseling", "Health"],
+  [/psycholog|psychiatr|behaviou?ral/i, "Psychology", "Health"],
   [/counsel(or|ing)|therapist|mental health/i, "Therapy & Counseling", "Psychology"],
+  [/\bpublic health\b/i, "Public Health", "Health"],
+  [/\b(health ?care admin\w*|patient (access|registration)|medical (office|records|billing|coding))\b/i, "Healthcare Administration"],
+  [/\bhospital\b/i, "Hospitals"],
   [/\b(medical|clinical|patient|radiolog\w*|physician)\b/i, "Medical", "Health"],
-  [/\b(health|healthcare|care)\b/i, "Health"],
-  [/\b(hr|human resources|people operations)\b/i, "Human Resources"],
+  [/\b(social work\w*|social services|case manage\w*)\b/i, "Social Services"],
+  [/\b(nonprofit|non-profit|volunteer|community (outreach|engagement))\b/i, "Non-Profit & Community"],
+  [/\b(hr|human resources)\b/i, "Human Resources"],
+  [/\bpeople (operations|partner|team)\b/i, "People Operations", "Human Resources"],
   [/\b(recruit\w*|talent)\b/i, "Recruiting & Talent Acquisition", "Human Resources"],
-  [/\b(digital marketing|seo|social media)\b/i, "Digital Marketing", "Marketing"],
+  [/\b(organizational development|change management)\b/i, "Organizational Development"],
+  [/\bsocial media\b/i, "Social Media", "Digital Marketing"],
+  [/\b(digital marketing|seo)\b/i, "Digital Marketing", "Marketing"],
   [/\b(marketing|brand|growth|advertising)\b/i, "Marketing"],
+  [/\bpublic relations\b/i, "Public Relations"],
+  [/\b(communications?)\b/i, "Communication"],
   [/\b(journalis\w*|editorial|news|media)\b/i, "Journalism & Media"],
-  [/\b(communications?|public relations)\b/i, "Communication"],
+  [/\b(producer|editor|editing)\b/i, "Producing & Editing"],
   [/\bcontent\b/i, "Digital Content"],
   [/\b(video|animation)\b/i, "Animation & Video"],
-  [/\bmechanical\b/i, "Mechanical Engineering", "Engineering"],
-  [/\belectrical\b/i, "Electrical Engineering", "Engineering"],
-  [/\b(civil|structural)\b/i, "Civil & Structural Engineering", "Engineering"],
-  [/\bhardware\b/i, "Hardware Engineering", "Engineering"],
+  [/\b(creative|copywrit\w*|art director)\b/i, "Creative"],
+  [/\b(music\w*|theat(er|re)|dancer|fine arts|performing)\b/i, "Performing & Fine Arts"],
+  [/\b(fashion|apparel|textile|industrial design\w*)\b/i, "Fashion & Industrial Design"],
+  [/\b(architectural|interior design\w*)\b/i, "Architecture & Interior Design"],
+  [/\bgraphic\b/i, "Graphic Design", "Design"],
+  [/\b(ux|ui|user experience)\b/i, "UX / UI Design", "Design"],
+  [/\bdesign\w*/i, "Design"],
+  [/\b(game|embedded|firmware)\b/i, "Game & Embedded Development"],
+  [/\b(web|mobile|ios|android|front[- ]?end) (developer|engineer\w*)\b/i, "Web & Mobile Development", "Software Engineering"],
+  [/\b(quality assurance|qa|test engineer)\b/i, "Quality Assurance & Testing"],
   [/\b(software|developer)\b/i, "Software Engineering", "Information Technology"],
   [/\b(cyber\w*|security engineer|information security)\b/i, "Cyber Security"],
-  [/\b(finance|financial|treasury)\b/i, "Finance"],
+  [/\b(cloud|network engineer\w*|devops|sre|site reliability)\b/i, "Cloud & Network Engineering"],
+  [/\b(help ?desk|it support|desktop support|technical support)\b/i, "IT Support & Help Desk", "Customer Support"],
+  [/\b(telecom\w*|wireless)\b/i, "Telecommunications"],
+  [/\bbiomedical\b/i, "Biomedical Engineering"],
+  [/\bchemical engineer/i, "Chemical Engineering"],
+  [/\bindustrial engineer/i, "Industrial Engineering"],
+  [/\b(aerospace|propulsion|avionics)\b/i, "Aerospace & Energy Engineering"],
+  [/\bmechanical\b/i, "Mechanical Engineering"],
+  [/\belectrical\b/i, "Electrical Engineering"],
+  [/\b(civil|structural)\b/i, "Civil & Structural Engineering"],
+  [/\bhardware\b/i, "Hardware Engineering"],
+  [/\b(construction|estimator)\b/i, "Construction"],
+  [/\b(manufacturing|assembl\w*|machine operator)\b/i, "Manufacturing"],
+  [/\b(electrician|plumber|welder|machinist|carpenter|hvac)\b/i, "Skilled Trades"],
+  [/\b(environmental health|ehs|safety)\b/i, "Environment, Health & Safety"],
+  [/\b(environmental|geolog\w*|hydrolog\w*|sustainability|climate)\b/i, "Environmental & Earth Science"],
+  [/\bchemist\w*/i, "Chemistry"],
+  [/\bphysic(s|ist)\b/i, "Physics"],
+  [/\b(agricultur\w*|agronom\w*|food science)\b/i, "Agriculture & Food Science"],
+  [/\b(biolog\w*|life science\w*|genom\w*)\b/i, "Biology & Life Sciences", "Biotech & Lab Science"],
+  [/\bresearch assistant\b/i, "Research Assistant", "Research"],
+  [/\b(research|lab|laboratory)\b/i, "Research", "Biotech & Lab Science"],
+  [/\b(product manag\w*|product manager)\b/i, "Product Management"],
+  [/\b(project|program) (manag\w*|coordinator)\b/i, "Project Management"],
+  [/\b(business analyst|business analysis)\b/i, "Business Analysis"],
+  [/\banalyst\b/i, "Data Analysis", "Data / Analytics"],
+  [/\b(consulting|consultant)\b/i, "Consulting"],
+  [/\b(supply chain|logistics)\b/i, "Supply Chain & Logistics", "Operations"],
+  [/\bprocurement\b/i, "Procurement"],
+  [/\b(administrative|admin assistant|office assistant|clerk)\b/i, "Administrative"],
+  [/\b(reception\w*|front desk)\b/i, "Reception & Front Desk"],
+  [/\b(janitor\w*|custodian|housekeep\w*|cleaner|facilit(y|ies))\b/i, "Cleaning & Facilities"],
+  [/\b(merchandis\w*|store operations)\b/i, "Store Operations & Merchandising"],
+  [/\boperations\b/i, "Operations"],
+  [/\b(sales development|account (executive|manager|management)|sdr|bdr)\b/i, "Sales & Account Management", "Sales"],
+  [/\b(sales|business development)\b/i, "Sales", "Client Relations"],
+  [/\bcustomer success\b/i, "Customer Success"],
+  [/\b(call center|contact center)\b/i, "Call Center", "Customer Service"],
+  [/\b(customer (service|support|experience))\b/i, "Customer Service"],
   [/\b(legal|law|paralegal)\b/i, "Legal"],
   [/\bcompliance\b/i, "Compliance"],
-  [/\b(sales|business development)\b/i, "Sales", "Client Relations"],
-  [/\bgraphic\b/i, "Graphic Design", "Design"],
-  [/\b(design\w*|ux|ui)\b/i, "Design"],
-  [/\boperations\b/i, "Operations"],
+  [/\b(policy|government|public affairs|legislative)\b/i, "Government & Public Policy"],
+  [/\b(police|security officer|loss prevention|dispatcher)\b/i, "Law Enforcement & Protective Services"],
+  [/\b(defense|military)\b/i, "Military & Defense"],
+  [/\b(teacher|substitute|paraprofessional)\b/i, "School Teaching", "Teaching"],
+  [/\bteaching\b/i, "Teaching"],
+  [/\b(tutor\w*|academic support)\b/i, "Tutoring & Academic Support"],
+  [/\b(admissions|registrar|faculty|professor|adjunct|student affairs)\b/i, "Higher Education"],
+  [/\b(child ?care|youth|daycare|after[- ]school|nanny)\b/i, "Childcare & Youth Development"],
+  [/\b(training|coach\w*|learning (and|&) development)\b/i, "Corporate Training & Coaching"],
+  [/\b(cook|chef|kitchen|culinary)\b/i, "Culinary & Kitchen", "Food Service"],
+  [/\b(hotel|lodging|concierge|resort)\b/i, "Hotels & Lodging", "Hospitality & Tourism"],
+  [/\b(hospitality|tourism)\b/i, "Hospitality & Tourism"],
+  [/\b(fitness|trainer|salon|stylist|barber|esthetic\w*)\b/i, "Personal Care & Fitness"],
+  [/\b(event\w*|recreation|lifeguard|camp)\b/i, "Events & Recreation"],
+];
+
+// Only used when no rule above matched
+const FALLBACK: [RegExp, ...string[]][] = [
+  [/\btechnician\b/i, "Technician"],
   [/\b(engineer(ing)?)\b/i, "Engineering"],
-  [/\b(research|lab|laboratory|biolog\w*)\b/i, "Research", "Biotech & Lab Science"],
+  [/\b(health|healthcare|care)\b/i, "Health"],
+  [/\b(business)\b/i, "Business"],
+  [/\b(intern|internship)\b/i, "Internship"],
 ];
 
 type Category = { name: string; pillar_slug: string | null };
 
-export function categorize(title: string, table: Category[], rules = CATEGORIES): Category {
+// Up to MAX_CATEGORIES categories for a title, main one first. Only names found in job_categories are used.
+export function categorize(title: string, table: Category[], rules = CATEGORIES): Category[] {
   const find = (name: string) => table.find((c) => c.name.toLowerCase() === name.toLowerCase());
-  for (const [pattern, ...names] of rules) {
-    if (!pattern.test(title)) continue;
-    const match = names.map(find).find(Boolean);
-    if (match) return match;
-  }
-  return find("General") || { name: "General", pillar_slug: null };
+  const pick = (list: [RegExp, ...string[]][]) => {
+    const found: Category[] = [];
+    for (const [pattern, ...names] of list) {
+      if (found.length >= MAX_CATEGORIES) break;
+      if (!pattern.test(title)) continue;
+      const match = names.map(find).find(Boolean);
+      if (match && !found.includes(match)) found.push(match);
+    }
+    return found;
+  };
+  const found = pick(rules);
+  if (found.length) return found;
+  const fallback = pick(FALLBACK);
+  if (fallback.length) return fallback;
+  return [find("General") || { name: "General", pillar_slug: null }];
 }
 
 const STATES: Record<string, string> = Object.fromEntries(
@@ -290,16 +361,17 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
   // With a day limit, jobs with no posting date are left out
   const tooOld = (job: Found) => !!maxDays && !(job.ageDays !== undefined && job.ageDays <= maxDays);
   const companies: Source[] = list || (mode === "hourly" ? hourlySources : sources);
-  const rules = mode === "hourly" ? HOURLY_CATEGORIES : CATEGORIES;
+  // Hourly jobs try their own rules first, then the full list, so e.g. an HR role is not left in General
+  const rules = mode === "hourly" ? [...HOURLY_CATEGORIES, ...CATEGORIES] : CATEGORIES;
   // When only one type is imported, only that type may be hidden as "closed"
   const onlyType = mode === "internship" || mode === "entry_level" ? mode : null;
   const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[], processed: 0, skippedWorkday: 0 };
 
   const table: Category[] = (await deps.query(`SELECT name, pillar_slug FROM job_categories`)).rows;
 
-  const refreshCategory = (key: string, c: Category) =>
+  const refreshCategory = (key: string, list: Category[]) =>
     deps.query(`UPDATE jobs SET category = $2, categories = $3, pillar_slug = $4 WHERE source_job_id = $1`,
-      [key, c.name, [c.name], c.pillar_slug]);
+      [key, list[0].name, list.map((c) => c.name), list[0].pillar_slug]);
 
   for (const source of companies) {
     if (source.ats === "workday" && Date.now() < workday.pausedUntil) {
@@ -349,10 +421,10 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
           continue;
         }
         liveKeys.push(key);
-        const category = categorize(job.title, table, rules);
+        const cats = categorize(job.title, table, rules);
 
         // Jobs imported earlier get the current category and pillar
-        if (!dryRun) await refreshCategory(key, category);
+        if (!dryRun) await refreshCategory(key, cats);
 
         const exists = await deps.query(
           `SELECT 1 FROM jobs WHERE source_job_id = $1 OR apply_url = $2 LIMIT 1`, [key, job.url]);
@@ -360,7 +432,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
 
         if (dryRun) {
           summary.added++;
-          summary.preview.push(`${jobType}: ${job.title} [${category.name}] (${source.name}, ${place})`);
+          summary.preview.push(`${jobType}: ${job.title} [${cats.map((c) => c.name).join(" / ")}] (${source.name}, ${place})`);
           continue;
         }
 
@@ -384,8 +456,8 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
             (title, description, category, categories, company, location, apply_url, posted_at, is_active,
              expires_at, job_type, country, state, city, source_job_id, status, company_id, plan_type, is_featured, pillar_slug)
            VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),TRUE,NOW() + INTERVAL '30 days',$8,$9,$10,$11,$12,'published',$13,'free',FALSE,$14)`,
-          [job.title, job.description, category.name, [category.name], source.name, label, job.url,
-           jobType, country, state, city, key, companyId, category.pillar_slug]);
+          [job.title, job.description, cats[0].name, cats.map((c) => c.name), source.name, label, job.url,
+           jobType, country, state, city, key, companyId, cats[0].pillar_slug]);
         summary.added++;
       }
 

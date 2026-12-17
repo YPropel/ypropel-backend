@@ -35,6 +35,11 @@ const FRONTEND_BASE_URL =
 
 //--- Pathfinder
 import OpenAI from "openai";
+import {
+  createAiResumeRouter,
+  ensureAiResumeTables,
+  grantCreditsFromSession,
+} from "./src/routes/aiResumeTailor";
 
 
 
@@ -7688,10 +7693,32 @@ app.post(
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    // Update user in your DB, assuming you use some 'query' helper function:
+    // SECURITY: only grant premium for a paid Stripe checkout that belongs to this user.
+    // (Previously any logged-in user could call this and become premium for free.)
+    const sessionId = String(req.body?.sessionId || req.body?.session_id || "");
+    if (!sessionId.startsWith("cs_")) {
+      return res.status(400).json({ error: "Missing checkout session" });
+    }
+    const session = await stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ["subscription"],
+    });
+    const owner = await query("SELECT stripe_customer_id FROM users WHERE id = $1", [userId]);
+    const ownsSession =
+      String(session.metadata?.userId || "") === String(userId) ||
+      (!!session.customer && session.customer === owner.rows[0]?.stripe_customer_id);
+    const sub = session.subscription;
+    const isPaid =
+      session.mode === "subscription" &&
+      session.status === "complete" &&
+      (sub?.status === "active" || sub?.status === "trialing");
+    if (!ownsSession || !isPaid) {
+      return res.status(403).json({ error: "No paid subscription found for this account" });
+    }
+
     const result = await query(
-      "UPDATE users SET is_premium = TRUE WHERE id = $1 RETURNING id, is_premium",
-      [userId]
+      `UPDATE users SET is_premium = TRUE, subscription_id = $2, subscription_status = $3
+       WHERE id = $1 RETURNING id, is_premium`,
+      [userId, sub?.id || null, sub?.status || "active"]
     );
 
     if (result.rowCount === 0) {
@@ -8092,6 +8119,15 @@ app.post(
 
     try {
       switch (event.type) {
+        case "checkout.session.completed": {
+          // AI resume tailoring credit packs (one-time payments)
+          const checkoutSession = event.data.object as any;
+          if (checkoutSession?.metadata?.paymentType === "ai_resume_credits") {
+            await grantCreditsFromSession(checkoutSession);
+            console.log(`Granted AI resume credits for session ${checkoutSession.id}`);
+          }
+          break;
+        }
         case "customer.subscription.created":
         case "customer.subscription.updated":
         case "customer.subscription.deleted":
@@ -8421,6 +8457,14 @@ app.post(
     }
   })
 );
+
+//=====================================================================
+//------------------ AI Resume Tailoring (premium) ---------------------
+app.use("/ai-resume", createAiResumeRouter({ openai, stripe, authenticateToken }));
+ensureAiResumeTables().catch((err) =>
+  console.error("Failed to create AI resume tables:", err)
+);
+//=====================================================================
 
 app.listen(port, () => {
   console.log(`Server running on http://localhost:${port}`);

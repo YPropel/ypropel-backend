@@ -9,7 +9,7 @@ const NOT_HOURLY = /\b(manager|supervisor|lead|leader|senior|sr|director|intern|
 // Roles that state an adult minimum age are left out of the hourly import
 const ADULTS_ONLY = /\b(at least|minimum( age)?( of)?|must be)\s*(18|19|21)\b|\b(18|21)\s*(\+|years of age|years or older|or older)/i;
 const rejected = new Set<string>(); // adults-only jobs already checked since the server started
-const MAX_LOOKUPS = 100; // new Workday jobs read per company per run
+const MAX_LOOKUPS = 25; // new Workday jobs read per company per run
 
 const HOURLY_CATEGORIES: [RegExp, ...string[]][] = [
   [/\b(crew|barista|host(ess)?|server|busser|dishwasher|food|kitchen|cook)\b/i, "Food Service"],
@@ -45,7 +45,12 @@ const toText = (html: string) =>
   decode(decode(html || "").replace(/<\/(p|li|h\d|div)>|<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
     .replace(/\n{3,}/g, "\n\n").trim();
 
-async function getJson(url: string, body?: object): Promise<any> {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const pace = { gapMs: 1500, retryMs: 15000 }; // Workday refuses rapid requests (HTTP 429)
+
+async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
+  const workday = url.includes(".myworkdayjobs.com");
+  if (workday) await sleep(pace.gapMs);
   const res = await fetch(url, {
     method: body ? "POST" : "GET",
     body: body ? JSON.stringify(body) : undefined,
@@ -53,6 +58,12 @@ async function getJson(url: string, body?: object): Promise<any> {
       "Content-Type": "application/json" },
     signal: AbortSignal.timeout(30000),
   });
+  if (res.status === 429 && attempt < 2) {
+    // Wait as long as the site asks (up to a minute), then try again
+    const asked = Number(res.headers?.get("retry-after")) * 1000;
+    await sleep(Math.min(asked || pace.retryMs * (attempt + 1), 60000));
+    return getJson(url, body, attempt + 1);
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -79,8 +90,8 @@ async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
 
 // Workday token is "tenant/wdN/site", taken from https://tenant.wdN.myworkdayjobs.com/site
 const WORKDAY_TERMS = ["intern", "new grad", "entry level", "junior", "early career", "residency", "trainee"];
-const HOURLY_TERMS = ["part time", "seasonal", "cashier", "crew", "team member", "sales associate", "barista"];
-const WORKDAY_PAGES = 25; // 20 jobs per page, per search term
+const HOURLY_TERMS = ["part time", "seasonal", "cashier"];
+const WORKDAY_PAGES = 3; // 20 jobs per page, per search term
 
 async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
   const [tenant, wd, site] = token.split("/");
@@ -92,7 +103,14 @@ async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
   for (const searchText of terms) {
     for (let page = 0; ; page++) {
       if (page === WORKDAY_PAGES) { truncated = true; break; }
-      const d = await getJson(`${api}/jobs`, { appliedFacets: {}, limit: 20, offset: page * 20, searchText });
+      let d: any;
+      try {
+        d = await getJson(`${api}/jobs`, { appliedFacets: {}, limit: 20, offset: page * 20, searchText });
+      } catch (err) {
+        if (!found.size) throw err;
+        truncated = true; // keep what was already read
+        break;
+      }
       for (const j of d.jobPostings || []) {
         if (!j.externalPath) continue;
         found.set(j.externalPath, {
@@ -282,7 +300,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
             if (!dryRun) await refreshCategory(key, categorize(job.title, table, rules));
             continue;
           }
-          if (rejected.has(key) || lookups >= MAX_LOOKUPS) continue;
+          if (rejected.has(key) || lookups >= (dryRun ? 5 : MAX_LOOKUPS)) continue;
           lookups++;
           try {
             Object.assign(job, await job.details());

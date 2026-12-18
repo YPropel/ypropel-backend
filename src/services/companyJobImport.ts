@@ -474,11 +474,16 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
           : classify(job.title);
         if (jobType && (mode === "internship" || mode === "entry_level") && jobType !== mode) continue;
         if (!jobType || !job.url) continue;
-        if (mode !== "hourly" && INSURANCE.test(job.title)) continue;
-        // In a job-type group, only titles of that type are imported (checked before any extra Workday request)
-        if (source.titleFilter && !source.titleFilter.test(job.title)) continue;
-        if (source.titleFilter && /\bdata entry\b/i.test(job.title)) continue;
         const key = prefix + job.id;
+        // Jobs left out below are still open at the company. They count as live, so jobs imported
+        // earlier (for example by another job type) are not hidden by mistake.
+        const skipped = (mode !== "hourly" && INSURANCE.test(job.title))
+          // In a job-type group, only titles of that type are imported (checked before any extra Workday request)
+          || (source.titleFilter && (!source.titleFilter.test(job.title) || /\bdata entry\b/i.test(job.title)));
+        if (skipped) {
+          liveKeys.push(key);
+          continue;
+        }
         // Workday needs one extra request per job, so only new jobs are looked up
         if (job.details) {
           const saved = await deps.query(
@@ -548,6 +553,12 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
         summary.added++;
       }
 
+      // Jobs that are still open but were hidden by mistake (Dec 18 bug) are shown again
+      if (!dryRun && liveKeys.length) {
+        await deps.query(
+          `UPDATE jobs SET is_active = TRUE
+           WHERE is_active = FALSE AND source_job_id = ANY($1::text[]) AND expires_at > NOW()`, [liveKeys]);
+      }
       // Hide jobs the company has removed. Only reached if its feed loaded successfully.
       if (!dryRun && !(jobs as any).truncated) {
         const res = await deps.query(

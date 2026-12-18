@@ -67,14 +67,17 @@ const allWorkdayBusyUntil = () => {
 const pausedFor = (s: Source) =>
   Math.max(0, Math.max(workday.pausedUntil.get(tenantOf(s)) || 0, allWorkdayBusyUntil()) - Date.now());
 const WORKDAY_COOLDOWN_MS = 3 * 60 * 1000;
-export const pace = { gapMs: 1500, retryMs: 5000 }; // Workday refuses rapid requests (HTTP 429)
+export const pace = { gapMs: 1500, retryMs: 5000, slowGapMs: 5000 }; // Workday refuses rapid requests (HTTP 429)
 
 // Requests to the same Workday site wait their turn, a short gap apart. Different sites run at the same time.
 const siteQueue = new Map<string, Promise<void>>();
+// Workday sites read by the slow background import get a longer gap between requests
+export const slowTenants = new Set<string>();
 function waitTurn(url: string): Promise<void> {
   const host = new URL(url).host;
+  const gap = slowTenants.has(host.split(".")[0]) ? pace.slowGapMs : pace.gapMs;
   const prev = siteQueue.get(host) || Promise.resolve();
-  const next = prev.then(() => sleep(pace.gapMs));
+  const next = prev.then(() => sleep(gap));
   siteQueue.set(host, next);
   return prev;
 }
@@ -395,6 +398,25 @@ function spreadWorkday(list: Source[]): Source[] {
   }
   return out;
 }
+
+// Workday companies of one job type, or of every job type ("all"), for the slow background import.
+// A company in several job types keeps every job type's titles.
+export function workdayCompaniesFor(group: string): Source[] {
+  const groups = group === "all" ? ROLE_GROUP_NAMES : [group];
+  const byToken = new Map<string, Source>();
+  for (const g of groups) {
+    for (const s of companiesFor("early", g)) {
+      if (s.ats !== "workday") continue;
+      const had = byToken.get(s.token);
+      byToken.set(s.token, had?.titleFilter && s.titleFilter
+        ? { ...had, titleFilter: new RegExp(`${had.titleFilter.source}|${s.titleFilter.source}`, "i") }
+        : had || s);
+    }
+  }
+  return [...byToken.values()];
+}
+export const tenantOfSource = (s: Source) => tenantOf(s);
+export type { Source };
 
 const NO_WORKDAY = "noworkday::"; // the admin page puts this before the group to leave out Workday companies
 

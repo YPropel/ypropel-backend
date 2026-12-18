@@ -28,7 +28,7 @@ import { wrapWithUnsubscribe } from "./src/emailTemplates";
 import { generateUnsubscribeToken } from "./utils/unsubscribeTokens";
 import { getJobRecommendationsForUser } from "./src/services/jobRecommendations";
 import { importCompanyJobs, companiesFor } from "./src/services/companyJobImport";
-import { registerCareerjetRoutes } from "./src/services/careerjet";
+import { registerSlowWorkdayRoutes } from "./src/services/slowWorkdayImport";
 const FRONTEND_BASE_URL =
   process.env.FRONTEND_BASE_URL || "https://ypropel.com";
 
@@ -8646,7 +8646,7 @@ ensureShopTables().catch((err) =>
   console.error("Failed to update shop tables:", err)
 );
 //=====================================================================
- registerCareerjetRoutes(app);
+  registerSlowWorkdayRoutes(app, authenticateToken);
 app.listen(port, () => {
   console.log(`Server running on http://localhost:${port}`);
   console.log("✅ All routes registered. Ready to receive requests.");

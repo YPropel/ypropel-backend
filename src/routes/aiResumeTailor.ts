@@ -42,6 +42,7 @@ export const AI_RESUME_CONFIG = {
     credits_1: { credits: 1, priceCents: num(process.env.AI_CREDITS_1_PRICE_CENTS, 299) },
     credits_5: { credits: 5, priceCents: num(process.env.AI_CREDITS_5_PRICE_CENTS, 999) },
   } as Record<string, { credits: number; priceCents: number }>,
+  miniCoursePriceCents: num(process.env.MINI_COURSE_PRICE_CENTS, 499), // $4.99 one course, lifetime
 };
 
 const FRONTEND_URL = (process.env.FRONTEND_BASE_URL || "https://www.ypropel.com").replace(/\/$/, "");
@@ -63,6 +64,14 @@ export async function ensureAiResumeTables() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_ai_resume_usage_user_date ON ai_resume_usage (user_id, created_at);
+    CREATE TABLE IF NOT EXISTS mini_course_purchases (
+      stripe_session_id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      course_id INTEGER NOT NULL,
+      amount_cents INTEGER,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_mini_course_purchases_user ON mini_course_purchases (user_id, course_id);
     CREATE TABLE IF NOT EXISTS ai_resume_credit_purchases (
       stripe_session_id TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL,
@@ -108,6 +117,38 @@ export async function grantCreditsFromSession(session: any): Promise<boolean> {
   }
 }
 
+// ---------- Single mini course purchases ($4.99, lifetime access) ----------
+export async function grantMiniCourseFromSession(session: any): Promise<boolean> {
+  if (session?.metadata?.paymentType !== "mini_course") return false;
+  if (session.payment_status !== "paid") return false;
+  const userId = Number(session.metadata.userId);
+  const courseId = Number(session.metadata.courseId);
+  if (!userId || !courseId) return false;
+  await query(
+    `INSERT INTO mini_course_purchases (stripe_session_id, user_id, course_id, amount_cents)
+     VALUES ($1, $2, $3, $4) ON CONFLICT (stripe_session_id) DO NOTHING`,
+    [session.id, userId, courseId, session.amount_total ?? null]
+  );
+  return true;
+}
+
+export async function getOwnedCourseIds(userId: number): Promise<number[]> {
+  const r = await query("SELECT DISTINCT course_id FROM mini_course_purchases WHERE user_id = $1", [userId]);
+  return r.rows.map((x: any) => Number(x.course_id));
+}
+
+// Premium members and admins can open every course; others only courses they bought
+export async function canAccessMiniCourse(userId: number, isAdmin: boolean, courseId: number): Promise<boolean> {
+  if (isAdmin) return true;
+  const u = await query("SELECT is_premium FROM users WHERE id = $1", [userId]);
+  if (u.rows[0]?.is_premium === true) return true;
+  const r = await query(
+    "SELECT 1 FROM mini_course_purchases WHERE user_id = $1 AND course_id = $2 LIMIT 1",
+    [userId, courseId]
+  );
+  return r.rows.length > 0;
+}
+
 // ---------- Entitlement helpers ----------
 async function getStatus(userId: number, isAdmin: boolean) {
   const u = await query("SELECT is_premium FROM users WHERE id = $1", [userId]);
@@ -132,6 +173,7 @@ async function getStatus(userId: number, isAdmin: boolean) {
     pricing: {
       premiumMonthly: AI_RESUME_CONFIG.premiumPriceCents,
       packs: Object.entries(AI_RESUME_CONFIG.packs).map(([id, p]) => ({ id, ...p })),
+      miniCourse: AI_RESUME_CONFIG.miniCoursePriceCents,
     },
   };
 }
@@ -237,6 +279,15 @@ export function createAiResumeRouter(deps: {
     authenticateToken,
     wrap(async (req, res) => {
       res.json(await getStatus(req.user!.userId, !!req.user!.isAdmin));
+    })
+  );
+
+  // ---- mini courses this member bought one by one ----
+  router.get(
+    "/my-courses",
+    authenticateToken,
+    wrap(async (req, res) => {
+      res.json({ courseIds: await getOwnedCourseIds(req.user!.userId) });
     })
   );
 
@@ -390,6 +441,38 @@ export function createAiResumeRouter(deps: {
         return res.json({ url: session.url });
       }
 
+      if (kind === "mini_course") {
+        const courseId = Number(req.body?.courseId);
+        const c = courseId ? await query("SELECT id, title FROM mini_courses WHERE id = $1", [courseId]) : null;
+        const course = c?.rows[0];
+        if (!course) return res.status(404).json({ error: "Course not found." });
+        if (await canAccessMiniCourse(userId, !!req.user!.isAdmin, courseId)) {
+          return res.status(400).json({ error: "You already have access to this course." });
+        }
+        const back = `/mini-courses?course=${courseId}`;
+        const session = await stripe.checkout.sessions.create({
+          mode: "payment",
+          customer: customerId,
+          line_items: [
+            {
+              price_data: {
+                currency: "usd",
+                product_data: {
+                  name: `YPropel Mini Course: ${String(course.title).slice(0, 200)}`,
+                  description: "Lifetime access to this course",
+                },
+                unit_amount: AI_RESUME_CONFIG.miniCoursePriceCents,
+              },
+              quantity: 1,
+            },
+          ],
+          metadata: { paymentType: "mini_course", userId: String(user.id), courseId: String(courseId) },
+          success_url: `${FRONTEND_URL}/ai-resume-success?session_id={CHECKOUT_SESSION_ID}&return=${encodeURIComponent(back)}`,
+          cancel_url: `${FRONTEND_URL}/mini-courses`,
+        });
+        return res.json({ url: session.url });
+      }
+
       const pack = AI_RESUME_CONFIG.packs[kind];
       if (!pack) return res.status(400).json({ error: "Unknown plan." });
 
@@ -434,6 +517,9 @@ export function createAiResumeRouter(deps: {
       if (session.metadata?.paymentType === "ai_resume_credits") {
         if (session.payment_status !== "paid") return res.json({ ok: false, pending: true });
         await grantCreditsFromSession(session);
+      } else if (session.metadata?.paymentType === "mini_course") {
+        if (session.payment_status !== "paid") return res.json({ ok: false, pending: true });
+        await grantMiniCourseFromSession(session);
       } else if (session.mode === "subscription") {
         const sub = session.subscription;
         const active = sub && (sub.status === "active" || sub.status === "trialing");

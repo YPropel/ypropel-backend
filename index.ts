@@ -39,6 +39,8 @@ import {
   createAiResumeRouter,
   ensureAiResumeTables,
   grantCreditsFromSession,
+  grantMiniCourseFromSession,
+  canAccessMiniCourse,
 } from "./src/routes/aiResumeTailor";
 
 
@@ -4416,7 +4418,11 @@ app.get(
     }
 
     const result = await query(sql, params);
-    res.json(result.rows);
+    // Course content links are for Premium members / buyers only (admins see everything)
+    const rows = req.user?.isAdmin
+      ? result.rows
+      : result.rows.map(({ content_url, ...rest }: any) => rest);
+    res.json(rows);
   })
 );
 
@@ -4430,6 +4436,15 @@ app.get(
     const result = await query("SELECT * FROM mini_courses WHERE id = $1", [id]);
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "Course not found" });
+    }
+
+    // Only Premium members, admins, or members who bought this course get the content
+    if (!req.user?.userId) {
+      return res.status(401).json({ error: "Please log in to access this course." });
+    }
+    const allowed = await canAccessMiniCourse(req.user.userId, !!req.user.isAdmin, id);
+    if (!allowed) {
+      return res.status(402).json({ code: "PREMIUM_REQUIRED", error: "This course is part of Student Premium." });
     }
 
     res.json(result.rows[0]);
@@ -8141,6 +8156,10 @@ app.post(
           if (checkoutSession?.metadata?.paymentType === "ai_resume_credits") {
             await grantCreditsFromSession(checkoutSession);
             console.log(`Granted AI resume credits for session ${checkoutSession.id}`);
+          }
+          if (checkoutSession?.metadata?.paymentType === "mini_course") {
+            await grantMiniCourseFromSession(checkoutSession);
+            console.log(`Granted mini course for session ${checkoutSession.id}`);
           }
           break;
         }

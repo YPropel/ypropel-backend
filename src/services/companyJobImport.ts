@@ -50,7 +50,7 @@ const toText = (html: string) =>
   decode(decode(html || "").replace(/<\/(p|li|h\d|div)>|<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
     .replace(/\n{3,}/g, "\n\n").trim();
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 // When Workday keeps answering HTTP 429 (too many requests), Workday companies wait a few minutes.
 // The admin page then tries those companies again by itself once the wait is over.
 // Each Workday site (tenant) gets its own pause, so one busy site no longer holds back all the others.
@@ -58,11 +58,21 @@ export const workday = { pausedUntil: new Map<string, number>() };
 const tenantOf = (s: Source) => s.token.split("/")[0];
 const pausedFor = (s: Source) => Math.max(0, (workday.pausedUntil.get(tenantOf(s)) || 0) - Date.now());
 const WORKDAY_COOLDOWN_MS = 3 * 60 * 1000;
-export const pace = { gapMs: 3000, retryMs: 20000 }; // Workday refuses rapid requests (HTTP 429)
+export const pace = { gapMs: 1500, retryMs: 5000 }; // Workday refuses rapid requests (HTTP 429)
+
+// Requests to the same Workday site wait their turn, a short gap apart. Different sites run at the same time.
+const siteQueue = new Map<string, Promise<void>>();
+function waitTurn(url: string): Promise<void> {
+  const host = new URL(url).host;
+  const prev = siteQueue.get(host) || Promise.resolve();
+  const next = prev.then(() => sleep(pace.gapMs));
+  siteQueue.set(host, next);
+  return prev;
+}
 
 async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
   const workday = url.includes(".myworkdayjobs.com");
-  if (workday) await sleep(pace.gapMs);
+  if (workday) await waitTurn(url);
   const res = await fetch(url, {
     method: body ? "POST" : "GET",
     body: body ? JSON.stringify(body) : undefined,
@@ -70,10 +80,11 @@ async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
       "Content-Type": "application/json" },
     signal: AbortSignal.timeout(30000),
   });
-  if (res.status === 429 && attempt < 3) {
-    // Wait as long as the site asks (up to a minute), then try again
+  if (res.status === 429 && attempt < 1) {
+    // One short wait, then give up on this company for now: the admin page tries it again later.
+    // (Long waits here made each run take far too long.)
     const asked = Number(res.headers?.get("retry-after")) * 1000;
-    await sleep(Math.min(asked || pace.retryMs * (attempt + 1), 60000));
+    await sleep(Math.min(asked || pace.retryMs, 10000));
     return getJson(url, body, attempt + 1);
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -432,10 +443,11 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
     deps.query(`UPDATE jobs SET category = $2, categories = $3, pillar_slug = $4 WHERE source_job_id = $1`,
       [key, list[0].name, list.map((c) => c.name), list[0].pillar_slug]);
 
-  for (const source of companies) {
+  // All companies of a request are read at the same time (each Workday site still one request at a time)
+  const handle = async (source: Source) => {
     if (source.ats === "workday" && pausedFor(source) > 0) {
       later(source);
-      continue;
+      return;
     }
     try {
       const jobs = await fetchJobs(source, mode);
@@ -547,11 +559,12 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
       if (source.ats === "workday" && /HTTP 429/.test(err.message)) {
         workday.pausedUntil.set(tenantOf(source), Date.now() + WORKDAY_COOLDOWN_MS);
         later(source);
-        continue;
+        return;
       }
       summary.failed.push(`${source.name}: ${err.message}`);
       summary.processed++;
     }
-  }
+  };
+  await Promise.all(companies.map(handle));
   return summary;
 }

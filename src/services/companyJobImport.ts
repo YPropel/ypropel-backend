@@ -56,7 +56,16 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 // Each Workday site (tenant) gets its own pause, so one busy site no longer holds back all the others.
 export const workday = { pausedUntil: new Map<string, number>() };
 const tenantOf = (s: Source) => s.token.split("/")[0];
-const pausedFor = (s: Source) => Math.max(0, (workday.pausedUntil.get(tenantOf(s)) || 0) - Date.now());
+// When several different Workday sites say "slow down" within a few minutes, Workday is limiting our server
+// as a whole, so every Workday company is set aside at once instead of each one being tried and refused.
+const busySites = new Map<string, number>(); // tenant -> time of its last HTTP 429
+const ALL_BUSY_AFTER = 3;
+const allWorkdayBusyUntil = () => {
+  const recent = [...busySites.values()].filter((t) => Date.now() - t < WORKDAY_COOLDOWN_MS);
+  return recent.length >= ALL_BUSY_AFTER ? Math.max(...recent) + WORKDAY_COOLDOWN_MS : 0;
+};
+const pausedFor = (s: Source) =>
+  Math.max(0, Math.max(workday.pausedUntil.get(tenantOf(s)) || 0, allWorkdayBusyUntil()) - Date.now());
 const WORKDAY_COOLDOWN_MS = 3 * 60 * 1000;
 export const pace = { gapMs: 1500, retryMs: 5000 }; // Workday refuses rapid requests (HTTP 429)
 
@@ -387,7 +396,10 @@ function spreadWorkday(list: Source[]): Source[] {
   return out;
 }
 
+const NO_WORKDAY = "noworkday::"; // the admin page puts this before the group to leave out Workday companies
+
 export function companiesFor(mode: Mode, group?: string): Source[] {
+  if (group?.startsWith(NO_WORKDAY)) return companiesFor(mode, group.slice(NO_WORKDAY.length)).filter((s) => s.ats !== "workday");
   const all: Source[] = mode === "hourly" ? hourlySources : sources;
   if (group?.startsWith(RETRY)) {
     // [ [group, companyName], ... ]
@@ -558,6 +570,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
     } catch (err: any) {
       if (source.ats === "workday" && /HTTP 429/.test(err.message)) {
         workday.pausedUntil.set(tenantOf(source), Date.now() + WORKDAY_COOLDOWN_MS);
+        busySites.set(tenantOf(source), Date.now());
         later(source);
         return;
       }

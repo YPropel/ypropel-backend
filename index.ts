@@ -42,6 +42,7 @@ import {
   grantMiniCourseFromSession,
   canAccessMiniCourse,
 } from "./src/routes/aiResumeTailor";
+import { createShopBulkRouter, ensureShopTables } from "./src/routes/shopBulkImport";
 
 
 
@@ -6400,7 +6401,7 @@ app.get("/shop/products", asyncHandler(async (req, res) => {
   try {
     const r = await query(
       `
-      SELECT p.id, p.title, p.note, p.price_text, p.image_url, p.affiliate_url
+      SELECT p.id, p.title, p.note, p.price_text, p.image_url, p.affiliate_url, p.store
       FROM shop_products p
       JOIN shop_categories c ON c.id = p.category_id
       WHERE c.slug = $1
@@ -8636,6 +8637,12 @@ app.post(
 app.use("/ai-resume", createAiResumeRouter({ openai, stripe, authenticateToken }));
 ensureAiResumeTables().catch((err) =>
   console.error("Failed to create AI resume tables:", err)
+);
+//=====================================================================
+//------------------ Shop: bulk add affiliate products ------------------
+app.use("/admin/shop", createShopBulkRouter({ authenticateToken }));
+ensureShopTables().catch((err) =>
+  console.error("Failed to update shop tables:", err)
 );
 //=====================================================================
 

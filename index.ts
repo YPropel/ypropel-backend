@@ -1865,7 +1865,8 @@ app.get(
     const result = await query(
       `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
         courses_completed, country, state, city, birthdate, volunteering_work, projects_completed, photo_url,
-        target_roles, target_role_other
+        target_roles, target_role_other,
+        (resume_url IS NOT NULL AND resume_url <> '' AND COALESCE(resume_visible_to_employers, FALSE)) AS has_resume
       FROM users`
     );
     res.json(result.rows);
@@ -4055,6 +4056,14 @@ app.post(
             `UPDATE users SET resume_url = $1 WHERE id = $2`,
              [uploadResult.secure_url, userId]
             );
+      // Optional "Let employers see my resume" choice sent with the upload
+      const visRaw = (req.body?.visible_to_employers ?? "").toString().toLowerCase();
+      if (visRaw === "true" || visRaw === "false") {
+        await query(`UPDATE users SET resume_visible_to_employers = $1 WHERE id = $2`, [
+          visRaw === "true",
+          userId,
+        ]);
+      }
 //-----------
 
       // Fetch user profile
@@ -4156,9 +4165,138 @@ app.delete(
 
     // Delete resume record
     await query(`DELETE FROM members_resumes WHERE id = $1`, [resumeId]);
+
+    // Keep the profile resume pointing at the newest remaining resume (or none)
+    const latestRes = await query(
+      `SELECT resume_url FROM members_resumes WHERE member_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      [userId]
+    );
+    await query(`UPDATE users SET resume_url = $1 WHERE id = $2`, [
+      latestRes.rows[0]?.resume_url || null,
+      userId,
+    ]);
     res.json({ message: "Resume deleted successfully" });
   })
 );
+
+
+//------- Employer Resume Database + premium "View Resume" ----------
+// Members choose whether employers can see their resume
+// (users.resume_visible_to_employers). Only premium company accounts
+// (is_company_premium) and admins can open resumes.
+query(
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS resume_visible_to_employers BOOLEAN DEFAULT FALSE`
+).catch((err: any) => console.error("resume_visible_to_employers column check failed:", err));
+
+async function isPremiumEmployer(req: Request): Promise<boolean> {
+  if (req.user?.isAdmin) return true;
+  const userId = req.user?.userId;
+  if (!userId) return false;
+  const r = await query(`SELECT is_company_premium, is_admin FROM users WHERE id = $1`, [userId]);
+  return r.rows[0]?.is_company_premium === true || r.rows[0]?.is_admin === true;
+}
+
+// Member: read my resume + visibility setting (used on the profile page)
+app.get(
+  "/members/my-resume",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user?.userId;
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    const u = await query(
+      `SELECT resume_url, COALESCE(resume_visible_to_employers, FALSE) AS resume_visible_to_employers
+       FROM users WHERE id = $1`,
+      [userId]
+    );
+    const latest = await query(
+      `SELECT id, file_name, created_at FROM members_resumes
+       WHERE member_id = $1 ORDER BY created_at DESC LIMIT 1`,
+      [userId]
+    );
+    res.json({
+      resume_url: u.rows[0]?.resume_url || null,
+      resume_visible_to_employers: u.rows[0]?.resume_visible_to_employers === true,
+      latest: latest.rows[0] || null,
+    });
+  })
+);
+
+// Member: turn "Let employers see my resume" on/off
+app.put(
+  "/members/resume-visibility",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const userId = req.user?.userId;
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    const visible = req.body?.visible === true;
+    await query(`UPDATE users SET resume_visible_to_employers = $1 WHERE id = $2`, [visible, userId]);
+    res.json({ resume_visible_to_employers: visible });
+  })
+);
+
+// Premium employers: open one member's resume (members page "View Resume")
+app.get(
+  "/members/:id/resume",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const memberId = parseInt(req.params.id, 10);
+    if (isNaN(memberId)) return res.status(400).json({ error: "Invalid member ID" });
+
+    const isSelf = req.user?.userId === memberId;
+    if (!isSelf && !(await isPremiumEmployer(req))) {
+      return res.status(403).json({
+        code: "COMPANY_PREMIUM_REQUIRED",
+        error: "Viewing member resumes is a premium feature for companies.",
+      });
+    }
+
+    const r = await query(
+      `SELECT resume_url, COALESCE(resume_visible_to_employers, FALSE) AS visible
+       FROM users WHERE id = $1`,
+      [memberId]
+    );
+    const row = r.rows[0];
+    if (!row || !row.resume_url || (!isSelf && !row.visible && !req.user?.isAdmin)) {
+      return res.status(404).json({ error: "This member has not shared a resume." });
+    }
+    res.json({ resume_url: row.resume_url });
+  })
+);
+
+// Premium employers: the resume database (list of members who shared a resume)
+app.get(
+  "/employer/resume-database",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    const countRes = await query(
+      `SELECT COUNT(*)::int AS total FROM users
+       WHERE resume_url IS NOT NULL AND resume_url <> ''
+         AND resume_visible_to_employers IS TRUE`
+    );
+    const total = countRes.rows[0]?.total ?? 0;
+
+    if (!(await isPremiumEmployer(req))) {
+      return res.status(403).json({
+        code: "COMPANY_PREMIUM_REQUIRED",
+        error: "The resume database is available on the premium company plan.",
+        total,
+      });
+    }
+
+    const result = await query(
+      `SELECT u.id, u.name, u.email, u.title, u.university, u.graduation_year, u.major, u.major_other,
+              u.experience_level, u.skills, u.country, u.state, u.city, u.photo_url,
+              u.target_roles, u.target_role_other, u.open_to_opportunities, u.resume_url,
+              (SELECT MAX(mr.created_at) FROM members_resumes mr WHERE mr.member_id = u.id) AS resume_uploaded_at
+       FROM users u
+       WHERE u.resume_url IS NOT NULL AND u.resume_url <> ''
+         AND u.resume_visible_to_employers IS TRUE
+       ORDER BY resume_uploaded_at DESC NULLS LAST, u.id DESC`
+    );
+    res.json({ total, candidates: result.rows });
+  })
+);
+//------- End Employer Resume Database ----------
 
 //---------------HERE Starts Admin backend functions----------
 //----------------------------------------------------------------------------------

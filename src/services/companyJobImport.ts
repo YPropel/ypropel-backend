@@ -53,7 +53,10 @@ const toText = (html: string) =>
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // When Workday keeps answering HTTP 429 (too many requests), Workday companies wait a few minutes.
 // The admin page then tries those companies again by itself once the wait is over.
-export const workday = { pausedUntil: 0 };
+// Each Workday site (tenant) gets its own pause, so one busy site no longer holds back all the others.
+export const workday = { pausedUntil: new Map<string, number>() };
+const tenantOf = (s: Source) => s.token.split("/")[0];
+const pausedFor = (s: Source) => Math.max(0, (workday.pausedUntil.get(tenantOf(s)) || 0) - Date.now());
 const WORKDAY_COOLDOWN_MS = 3 * 60 * 1000;
 export const pace = { gapMs: 3000, retryMs: 20000 }; // Workday refuses rapid requests (HTTP 429)
 
@@ -109,10 +112,10 @@ async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
 
 // Workday token is "tenant/wdN/site", taken from https://tenant.wdN.myworkdayjobs.com/site
 const WORKDAY_TERMS = ["intern", "new grad", "entry level", "junior", "early career", "residency", "trainee"];
-const INTERN_TERMS = ["intern", "internship", "co-op"];
-const ENTRY_TERMS = ["new grad", "entry level", "junior", "early career", "residency", "trainee"];
+const INTERN_TERMS = ["intern", "co-op"]; // fewer searches = fewer Workday requests
+const ENTRY_TERMS = ["new grad", "entry level", "early career", "junior", "residency"];
 const HOURLY_TERMS = ["part time", "seasonal", "cashier"];
-const WORKDAY_PAGES = 3; // 20 jobs per page, per search term
+const WORKDAY_PAGES = 2; // 20 jobs per page, per search term
 
 async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
   const [tenant, wd, site] = token.split("/");
@@ -410,7 +413,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
     summary.skippedWorkday++;
     summary.processed++;
     if (!summary.retryLater.some(([, n]) => n === source.name)) summary.retryLater.push([source.group || "", source.name]);
-    summary.workdayWaitMs = Math.max(0, workday.pausedUntil - Date.now());
+    summary.workdayWaitMs = Math.max(summary.workdayWaitMs, pausedFor(source));
   };
   // Imported jobs are linked to a company profile only if one already exists.
   // New company profiles are created by employers, never by this import (Rania, Dec 18).
@@ -430,7 +433,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
       [key, list[0].name, list.map((c) => c.name), list[0].pillar_slug]);
 
   for (const source of companies) {
-    if (source.ats === "workday" && Date.now() < workday.pausedUntil) {
+    if (source.ats === "workday" && pausedFor(source) > 0) {
       later(source);
       continue;
     }
@@ -542,7 +545,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
       summary.processed++;
     } catch (err: any) {
       if (source.ats === "workday" && /HTTP 429/.test(err.message)) {
-        workday.pausedUntil = Date.now() + WORKDAY_COOLDOWN_MS;
+        workday.pausedUntil.set(tenantOf(source), Date.now() + WORKDAY_COOLDOWN_MS);
         later(source);
         continue;
       }

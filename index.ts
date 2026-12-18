@@ -206,9 +206,15 @@ async function sendJobDigestToAllUsers(jobLimitPerUser: number = 10) {
         AND u.email <> ''
         -- ✅ respect unsubscribe: default TRUE, unless explicitly turned off
         AND COALESCE(p.marketing_emails_enabled, TRUE) = TRUE
+        -- ⭐ Premium: same-day alerts (every daily run). Free members: weekly digest.
         AND (
           u.job_alert_last_sent_at IS NULL
-          OR u.job_alert_last_sent_at < NOW() - INTERVAL '1 day'
+          OR u.job_alert_last_sent_at < NOW() - (
+            CASE WHEN COALESCE(u.is_premium, FALSE) OR COALESCE(u.is_admin, FALSE)
+                 THEN INTERVAL '20 hours'
+                 ELSE INTERVAL '7 days'
+            END
+          )
         )
         AND EXISTS (
           SELECT 1
@@ -3836,6 +3842,16 @@ app.post(
     } = req.body;
 
     if (!name) return res.status(400).json({ error: "Service name is required" });
+
+    // ⭐ Posting a freelance service is a Student Premium feature (browsing stays free)
+    const premRes = await query("SELECT is_premium, is_admin FROM users WHERE id = $1", [userId]);
+    const canPost = premRes.rows[0]?.is_premium === true || premRes.rows[0]?.is_admin === true;
+    if (!canPost) {
+      return res.status(402).json({
+        code: "PREMIUM_REQUIRED",
+        error: "Posting your freelance service is part of Student Premium.",
+      });
+    }
 
     const galleryJson = gallery ? JSON.stringify(gallery) : null;
 

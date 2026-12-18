@@ -351,8 +351,16 @@ export function createAiResumeRouter(deps: {
         await query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2", [customerId, user.id]);
       }
 
-      const successUrl = `${FRONTEND_URL}/ai-resume-success?session_id={CHECKOUT_SESSION_ID}${jobId ? `&job=${jobId}` : ""}`;
-      const cancelUrl = jobId ? `${FRONTEND_URL}/jobs/${jobId}` : `${FRONTEND_URL}/jobs`;
+      // Optional same-site page to come back to (e.g. "/freelance"); never an outside URL
+      const rawReturn = String(req.body?.returnPath || "");
+      const returnPath = /^\/[a-zA-Z0-9\-_/?=&]*$/.test(rawReturn) && !rawReturn.startsWith("//") ? rawReturn : "";
+      const successUrl =
+        `${FRONTEND_URL}/ai-resume-success?session_id={CHECKOUT_SESSION_ID}` +
+        (jobId ? `&job=${jobId}` : "") +
+        (returnPath ? `&return=${encodeURIComponent(returnPath)}` : "");
+      const cancelUrl = jobId
+        ? `${FRONTEND_URL}/jobs/${jobId}`
+        : `${FRONTEND_URL}${returnPath || "/jobs"}`;
 
       if (kind === "subscription") {
         const metadata = { subscriptionType: "student", userId: String(user.id), plan: "student_premium_8" };
@@ -365,7 +373,8 @@ export function createAiResumeRouter(deps: {
                 currency: "usd",
                 product_data: {
                   name: "YPropel Student Premium",
-                  description: "AI resume tailoring, gap analysis & interview guides for every job, plus premium mini courses",
+                  description:
+                    "AI resume tailoring, gap analysis & interview guides, freelance service listing, same-day job alerts, premium mini courses",
                 },
                 unit_amount: AI_RESUME_CONFIG.premiumPriceCents,
                 recurring: { interval: "month" },

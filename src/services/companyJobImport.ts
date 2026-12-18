@@ -1,6 +1,8 @@
 // Admin-run import of internships and entry-level jobs from public company career feeds.
 import sources from "./jobSources.json";
 import hourlySources from "./hourlySources.json";
+// Job-type groups shown on the admin page: well-known companies, plus which job titles belong in the group
+import roleGroups from "./roleGroups.json";
 
 // "early" = internships and entry level together; "internship" and "entry_level" import one type each
 export type Mode = "early" | "internship" | "entry_level" | "hourly";
@@ -11,6 +13,8 @@ const NOT_HOURLY = /\b(manager|supervisor|lead|leader|senior|sr|director|intern|
 const ADULTS_ONLY = /\b(at least|minimum( age)?( of)?|must be)\s*(18|19|21)\b|\b(18|21)\s*(\+|years of age|years or older|or older)/i;
 const rejected = new Set<string>(); // adults-only jobs already checked since the server started
 const MAX_LOOKUPS = 25; // new Workday jobs read per company per run
+// Insurance jobs are never imported (Rania, Dec 18)
+const INSURANCE = /\b(insurance|insurer|underwrit\w*|claims?|actuar\w*|reinsurance)\b/i;
 
 const HOURLY_CATEGORIES: [RegExp, ...string[]][] = [
   [/\b(crew|barista|host(ess)?|server|busser|dishwasher|food|kitchen|cook)\b/i, "Food Service"],
@@ -25,7 +29,7 @@ type Deps = {
   splitLocation: (raw: string) => { city: string | null; state: string | null; country: string | null };
   getOrCreateCompanyByName: (name: string, ownerUserId: number | null) => Promise<{ id: number | null }>;
 };
-type Source = { name: string; ats: string; token: string; group?: string };
+type Source = { name: string; ats: string; token: string; group?: string; titleFilter?: RegExp };
 type Found = { id: string; title: string; location: string; url: string; description: string; ageDays?: number; details?: () => Promise<{ location: string; description: string }> };
 
 const INTERN = /\b(intern|interns|internship|co-?op)\b/i;
@@ -47,8 +51,10 @@ const toText = (html: string) =>
     .replace(/\n{3,}/g, "\n\n").trim();
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-// When Workday answers HTTP 429, its companies are skipped for an hour so the other systems still run
+// When Workday keeps answering HTTP 429 (too many requests), Workday companies wait a few minutes.
+// The admin page then tries those companies again by itself once the wait is over.
 export const workday = { pausedUntil: 0 };
+const WORKDAY_COOLDOWN_MS = 3 * 60 * 1000;
 export const pace = { gapMs: 3000, retryMs: 20000 }; // Workday refuses rapid requests (HTTP 429)
 
 async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
@@ -61,7 +67,7 @@ async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
       "Content-Type": "application/json" },
     signal: AbortSignal.timeout(30000),
   });
-  if (res.status === 429 && attempt < 2) {
+  if (res.status === 429 && attempt < 3) {
     // Wait as long as the site asks (up to a minute), then try again
     const asked = Number(res.headers?.get("retry-after")) * 1000;
     await sleep(Math.min(asked || pace.retryMs * (attempt + 1), 60000));
@@ -121,8 +127,8 @@ async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
       let d: any;
       try {
         d = await getJson(`${api}/jobs`, { appliedFacets: {}, limit: 20, offset: page * 20, searchText });
-      } catch (err) {
-        if (!found.size) throw err;
+      } catch (err: any) {
+        if (!found.size || /HTTP 429/.test(err?.message || "")) throw err;
         truncated = true; // keep what was already read
         break;
       }
@@ -162,12 +168,10 @@ const CATEGORIES: [RegExp, ...string[]][] = [
   [/\bmarketing (analy\w*|insights)\b/i, "Marketing Analysis"],
   [/\b(data|analytics)\b/i, "Data Analysis", "Data / Analytics"],
   [/\bquantitative\b/i, "Quantitative & Statistical Analysis"],
-  [/\bactuar\w*/i, "Actuarial Science"],
   [/\btax\b/i, "Tax Services", "Accounting"],
   [/\b(audit\w*|assurance)\b/i, "Audit and Assurance", "Accounting"],
   [/\b(accounting|accountant|accounts (payable|receivable)|bookkeep\w*|cpa)\b/i, "Accounting"],
   [/\b(banking|banker|bank teller|teller)\b/i, "Banking"],
-  [/\b(insurance|underwrit\w*|claims)\b/i, "Insurance"],
   [/\b(wealth|investment|portfolio|asset management|private equity|equity research)\b/i, "Wealth & Investment Management", "Finance"],
   [/\b(finance|financial|treasury)\b/i, "Finance"],
   [/\b(real estate|leasing|property management)\b/i, "Real Estate"],
@@ -352,9 +356,43 @@ export function usLocation(raw: string): string | null {
   return (raw || "").split(/[;|\/]| or /).map((p) => p.trim()).find(isUS) || null;
 }
 
+type RoleGroup = { title: string; companies: string[] };
+const ROLE_GROUPS = roleGroups as Record<string, RoleGroup>;
+export const ROLE_GROUP_NAMES = Object.keys(ROLE_GROUPS);
+const RETRY = "retry::"; // the admin page sends "retry::" + a JSON list of company names to try again
+
+// Workday companies are spread out between the others, so Workday gets fewer requests in a row
+function spreadWorkday(list: Source[]): Source[] {
+  const wd = list.filter((s) => s.ats === "workday");
+  const other = list.filter((s) => s.ats !== "workday");
+  const out: Source[] = [];
+  while (wd.length || other.length) {
+    if (other.length) out.push(other.shift()!);
+    if (wd.length) out.push(wd.shift()!);
+  }
+  return out;
+}
+
 export function companiesFor(mode: Mode, group?: string): Source[] {
   const all: Source[] = mode === "hourly" ? hourlySources : sources;
-  return group ? all.filter((c) => c.group === group) : all;
+  if (group?.startsWith(RETRY)) {
+    // [ [group, companyName], ... ]
+    let pairs: [string, string][] = [];
+    try { pairs = JSON.parse(group.slice(RETRY.length)); } catch { pairs = []; }
+    return pairs.flatMap(([g, name]) => {
+      const role = ROLE_GROUPS[g];
+      const unique = new Map(all.filter((s) => s.name === name).map((s) => [s.ats + s.token, s]));
+      return [...unique.values()].map((s) => ({ ...s, group: g, titleFilter: role ? new RegExp(role.title, "i") : undefined }));
+    });
+  }
+  const role = group ? ROLE_GROUPS[group] : undefined;
+  if (role && mode !== "hourly") {
+    const names = new Set(role.companies);
+    const titleFilter = new RegExp(role.title, "i");
+    const unique = new Map(all.filter((s) => names.has(s.name)).map((s) => [s.ats + s.token, s]));
+    return spreadWorkday([...unique.values()].map((s) => ({ ...s, group, titleFilter })));
+  }
+  return group && mode !== "hourly" ? all.filter((c) => c.group === group) : all;
 }
 
 export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Source[], mode: Mode = "early", maxDays?: number) {
@@ -365,7 +403,25 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
   const rules = mode === "hourly" ? [...HOURLY_CATEGORIES, ...CATEGORIES] : CATEGORIES;
   // When only one type is imported, only that type may be hidden as "closed"
   const onlyType = mode === "internship" || mode === "entry_level" ? mode : null;
-  const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[], processed: 0, skippedWorkday: 0 };
+  const summary = { added: 0, closed: 0, failed: [] as string[], preview: [] as string[], processed: 0, skippedWorkday: 0,
+    // Workday companies to try again after workdayWaitMs: [group, companyName]
+    retryLater: [] as [string, string][], workdayWaitMs: 0 };
+  const later = (source: Source) => {
+    summary.skippedWorkday++;
+    summary.processed++;
+    if (!summary.retryLater.some(([, n]) => n === source.name)) summary.retryLater.push([source.group || "", source.name]);
+    summary.workdayWaitMs = Math.max(0, workday.pausedUntil - Date.now());
+  };
+  // Imported jobs are linked to a company profile only if one already exists.
+  // New company profiles are created by employers, never by this import (Rania, Dec 18).
+  const companyIds = new Map<string, number | null>();
+  const existingCompanyId = async (name: string) => {
+    if (!companyIds.has(name)) {
+      const r = await deps.query(`SELECT id FROM companies WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1`, [name]);
+      companyIds.set(name, r.rows[0]?.id ?? null);
+    }
+    return companyIds.get(name)!;
+  };
 
   const table: Category[] = (await deps.query(`SELECT name, pillar_slug FROM job_categories`)).rows;
 
@@ -375,8 +431,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
 
   for (const source of companies) {
     if (source.ats === "workday" && Date.now() < workday.pausedUntil) {
-      summary.skippedWorkday++;
-      summary.processed++;
+      later(source);
       continue;
     }
     try {
@@ -392,6 +447,10 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
           : classify(job.title);
         if (jobType && (mode === "internship" || mode === "entry_level") && jobType !== mode) continue;
         if (!jobType || !job.url) continue;
+        if (mode !== "hourly" && INSURANCE.test(job.title)) continue;
+        // In a job-type group, only titles of that type are imported (checked before any extra Workday request)
+        if (source.titleFilter && !source.titleFilter.test(job.title)) continue;
+        if (source.titleFilter && /\bdata entry\b/i.test(job.title)) continue;
         const key = prefix + job.id;
         // Workday needs one extra request per job, so only new jobs are looked up
         if (job.details) {
@@ -407,6 +466,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
           try {
             Object.assign(job, await job.details());
           } catch (err: any) {
+            if (/HTTP 429/.test(err.message)) throw err; // Workday wants a break: try this company again later
             console.warn(`Could not read ${job.title} (${source.name}): ${err.message}`);
             continue;
           }
@@ -446,9 +506,9 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
 
         let companyId: number | null = null;
         try {
-          companyId = (await deps.getOrCreateCompanyByName(source.name, null)).id;
+          companyId = await existingCompanyId(source.name);
         } catch (err: any) {
-          console.warn(`Company record not created for ${source.name}: ${err.message}`);
+          console.warn(`Company lookup failed for ${source.name}: ${err.message}`);
         }
 
         await deps.query(
@@ -482,9 +542,8 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
       summary.processed++;
     } catch (err: any) {
       if (source.ats === "workday" && /HTTP 429/.test(err.message)) {
-        workday.pausedUntil = Date.now() + 60 * 60 * 1000;
-        summary.skippedWorkday++;
-        summary.processed++;
+        workday.pausedUntil = Date.now() + WORKDAY_COOLDOWN_MS;
+        later(source);
         continue;
       }
       summary.failed.push(`${source.name}: ${err.message}`);

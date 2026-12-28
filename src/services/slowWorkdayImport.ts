@@ -4,11 +4,11 @@
 import { query } from "../../db";
 import { importCompanyJobs, workdayCompaniesFor, workday, slowTenants, tenantOfSource, Source, ROLE_GROUP_NAMES } from "./companyJobImport";
 
-const GAP_MS = 90 * 1000; // pause between two companies
+const GAP_MS = 20 * 1000; // pause between two companies (each Workday request is already spaced 25 s apart)
 const BUSY_WAIT_MS = 5 * 60 * 1000; // extra pause after Workday says "slow down"
 const MAX_TRIES = 3; // a busy company is put back at the end of the line up to this many times
 
-type Mode = "internship" | "entry_level";
+type Mode = "internship" | "entry_level" | "hourly";
 const state = {
   running: false, stopRequested: false,
   mode: "internship" as Mode, group: "all", maxDays: 0 as number | undefined,
@@ -95,15 +95,15 @@ export function registerSlowWorkdayRoutes(app: any, authenticateToken: any) {
   app.post("/admin/jobs/slow-workday/start", authenticateToken, (req: any, res: any) => {
     if (!adminOnly(req, res)) return;
     if (state.running) return res.status(409).json({ error: "The slow Workday import is already running." });
-    const mode: Mode = req.body?.mode === "entry_level" ? "entry_level" : "internship";
-    const group = ROLE_GROUP_NAMES.includes(req.body?.group) ? req.body.group : "all";
-    const list = workdayCompaniesFor(group);
+    const mode: Mode = ["entry_level", "hourly"].includes(req.body?.mode) ? req.body.mode : "internship";
+    const group = mode === "hourly" ? "hourly" : ROLE_GROUP_NAMES.includes(req.body?.group) ? req.body.group : "all";
+    const list = workdayCompaniesFor(group, mode);
     Object.assign(state, {
       running: true, stopRequested: false, mode, group, maxDays: Number(req.body?.maxDays) || undefined,
       total: list.length, done: 0, current: "", nextAt: 0, added: 0, closed: 0, failed: [], gaveUp: [],
       startedAt: Date.now(), finishedAt: 0, log: [],
     });
-    note(`Started: ${list.length} Workday companies (${group === "all" ? "all job types" : group}, ${mode === "internship" ? "internships" : "entry-level"}).`);
+    note(`Started: ${list.length} Workday companies (${group === "all" ? "all job types" : group}, ${mode === "internship" ? "internships" : mode === "hourly" ? "hourly and part-time" : "entry-level"}).`);
     runLoop(list).catch((err) => { note(`Stopped by an error: ${err.message}`); });
     res.json(status());
   });

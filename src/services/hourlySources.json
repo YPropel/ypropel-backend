@@ -1,4 +1,12 @@
 [
+  {"name": "Sweetgreen", "ats": "greenhouse", "token": "sweetgreen", "group": "Retail, Food & Transportation"},
+  {"name": "Gopuff", "ats": "lever", "token": "gopuff", "group": "Retail, Food & Transportation"},
+  {"name": "Alo Yoga", "ats": "greenhouse", "token": "aloyoga", "group": "Retail, Food & Transportation"},
+  {"name": "Solidcore", "ats": "lever", "token": "solidcore", "group": "Retail, Food & Transportation"},
+  {"name": "Tecovas", "ats": "greenhouse", "token": "tecovas", "group": "Retail, Food & Transportation"},
+  {"name": "Everlane", "ats": "greenhouse", "token": "everlane", "group": "Retail, Food & Transportation"},
+  {"name": "Glossier", "ats": "greenhouse", "token": "glossier", "group": "Retail, Food & Transportation"},
+  {"name": "Mejuri", "ats": "greenhouse", "token": "mejuri", "group": "Retail, Food & Transportation"},
   {"name": "Target", "ats": "workday", "token": "target/wd5/targetcareers", "group": "Retail, Food & Transportation"},
   {"name": "Walmart", "ats": "workday", "token": "walmart/wd5/WalmartExternal", "group": "Retail, Food & Transportation"},
   {"name": "Kohl's", "ats": "workday", "token": "kohls/wd1/kohlscareers", "group": "Retail, Food & Transportation"},

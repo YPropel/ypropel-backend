@@ -2112,5 +2112,13 @@
   {"name": "AMEND Consulting", "ats": "greenhouse", "token": "amendconsulting", "group": "Finance, Accounting & Insurance"},
   {"name": "66 Degrees", "ats": "greenhouse", "token": "66degrees", "group": "Tech & AI"},
   {"name": "2K", "ats": "greenhouse", "token": "2kearlycareers", "group": "Tech & AI"},
-  {"name": "10Beauty", "ats": "greenhouse", "token": "10beauty", "group": "Tech & AI"}
+  {"name": "10Beauty", "ats": "greenhouse", "token": "10beauty", "group": "Tech & AI"},
+  {"name": "IMC", "ats": "greenhouse", "token": "imc", "group": "Finance, Accounting & Insurance"},
+  {"name": "Bridgewater Associates", "ats": "greenhouse", "token": "bridgewater89", "group": "Finance, Accounting & Insurance"},
+  {"name": "Jump Trading", "ats": "greenhouse", "token": "jumptrading", "group": "Finance, Accounting & Insurance"},
+  {"name": "Betterment", "ats": "greenhouse", "token": "betterment", "group": "Finance, Accounting & Insurance"},
+  {"name": "BILL", "ats": "greenhouse", "token": "billcom", "group": "Finance, Accounting & Insurance"},
+  {"name": "Justworks", "ats": "greenhouse", "token": "justworks", "group": "Finance, Accounting & Insurance"},
+  {"name": "Wealthfront", "ats": "lever", "token": "wealthfront", "group": "Finance, Accounting & Insurance"},
+  {"name": "AQR Capital Management", "ats": "greenhouse", "token": "aqr", "group": "Finance, Accounting & Insurance"}
 ]

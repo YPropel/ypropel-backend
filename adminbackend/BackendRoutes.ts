@@ -2,6 +2,7 @@ import express, { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import axios from "axios";
 import { query } from "../db";
+import { registerCareerPageImport } from "../src/services/careerPageImport";
 
 import Parser from "rss-parser";
 
@@ -941,5 +942,8 @@ router.post(
     }
   })
 );
+
+// ----------------- IMPORT ALL JOBS FROM A CAREER PAGE LINK -------------------
+registerCareerPageImport(router, adminOnly);
 
 export default router;

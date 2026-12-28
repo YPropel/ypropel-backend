@@ -67,7 +67,9 @@ const allWorkdayBusyUntil = () => {
 const pausedFor = (s: Source) =>
   Math.max(0, Math.max(workday.pausedUntil.get(tenantOf(s)) || 0, allWorkdayBusyUntil()) - Date.now());
 const WORKDAY_COOLDOWN_MS = 3 * 60 * 1000;
-export const pace = { gapMs: 1500, retryMs: 5000, slowGapMs: 5000 }; // Workday refuses rapid requests (HTTP 429)
+// Workday refuses rapid requests (HTTP 429). Measured Dec 28: about 3 requests a minute from one server
+// get through; more and Workday blocks every Workday site for about a minute. The slow import stays under that.
+export const pace = { gapMs: 1500, retryMs: 5000, slowGapMs: 25000, slowBlockedMs: 90000 };
 
 // Requests to the same Workday site wait their turn, a short gap apart. Different sites run at the same time.
 const siteQueue = new Map<string, Promise<void>>();
@@ -75,10 +77,12 @@ const siteQueue = new Map<string, Promise<void>>();
 export const slowTenants = new Set<string>();
 function waitTurn(url: string): Promise<void> {
   const host = new URL(url).host;
-  const gap = slowTenants.has(host.split(".")[0]) ? pace.slowGapMs : pace.gapMs;
-  const prev = siteQueue.get(host) || Promise.resolve();
-  const next = prev.then(() => sleep(gap));
-  siteQueue.set(host, next);
+  const slow = slowTenants.has(host.split(".")[0]);
+  // The limit covers all of Workday, so slow requests share one line across every Workday site
+  const line = slow ? "all-workday" : host;
+  const prev = siteQueue.get(line) || Promise.resolve();
+  const next = prev.then(() => sleep(slow ? pace.slowGapMs : pace.gapMs));
+  siteQueue.set(line, next);
   return prev;
 }
 
@@ -92,7 +96,13 @@ async function getJson(url: string, body?: object, attempt = 0): Promise<any> {
       "Content-Type": "application/json" },
     signal: AbortSignal.timeout(30000),
   });
-  if (res.status === 429 && attempt < 1) {
+  const slow = workday && slowTenants.has(new URL(url).host.split(".")[0]);
+  if (res.status === 429 && slow && attempt < 3) {
+    // Slow import: Workday is cooling down. Wait it out and ask again, instead of skipping the company.
+    await sleep(pace.slowBlockedMs);
+    return getJson(url, body, attempt + 1);
+  }
+  if (res.status === 429 && !slow && attempt < 1) {
     // One short wait, then give up on this company for now: the admin page tries it again later.
     // (Long waits here made each run take far too long.)
     const asked = Number(res.headers?.get("retry-after")) * 1000;
@@ -129,7 +139,10 @@ async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
     return d.jobs.filter((j: any) => j.isListed !== false).map((j: any) => ({ id: j.id, title: j.title,
       location: j.location || "", url: j.jobUrl, description: j.descriptionPlain || "", ageDays: ageFrom(j.publishedAt) }));
   }
-  if (ats === "workday") return fetchWorkday(token, terms);
+  if (ats === "workday") {
+    const slow = slowTenants.has(token.split("/")[0]);
+    return fetchWorkday(token, slow ? SLOW_TERMS[mode] || terms : terms, slow);
+  }
   throw new Error(`Unknown system "${ats}"`);
 }
 
@@ -137,10 +150,15 @@ async function fetchJobs({ ats, token }: Source, mode: Mode): Promise<Found[]> {
 const WORKDAY_TERMS = ["intern", "new grad", "entry level", "junior", "early career", "residency", "trainee"];
 const INTERN_TERMS = ["intern", "co-op"]; // fewer searches = fewer Workday requests
 const ENTRY_TERMS = ["new grad", "entry level", "early career", "junior", "residency"];
-const HOURLY_TERMS = ["part time", "seasonal", "cashier"];
-const WORKDAY_PAGES = 2; // 20 jobs per page, per search term
+const HOURLY_TERMS = ["part time", "seasonal", "cashier", "crew member", "team member", "sales associate"];
+const WORKDAY_PAGES = 2;
+// Slow import: fewer, bigger searches so each company needs only about 10-15 requests
+const SLOW_TERMS: Record<string, string[]> = {
+  hourly: ["part time", "team member", "cashier"], internship: ["intern"], entry_level: ["entry level", "new grad", "early career"],
+};
+const SLOW_LOOKUPS = 12; // new Workday jobs read per company by the slow background import // 20 jobs per page, per search term
 
-async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
+async function fetchWorkday(token: string, terms: string[], slow = false): Promise<Found[]> {
   const [tenant, wd, site] = token.split("/");
   const host = `https://${tenant}.${wd}.myworkdayjobs.com`;
   const api = `${host}/wday/cxs/${tenant}/${site}`;
@@ -149,7 +167,9 @@ async function fetchWorkday(token: string, terms: string[]): Promise<Found[]> {
 
   for (const searchText of terms) {
     for (let page = 0; ; page++) {
-      if (page === WORKDAY_PAGES) { truncated = true; break; }
+      // The slow background import can afford to read more pages
+      // The slow import reads 3 pages when it has one search, 1 page when it has several
+      if (page === (slow ? (terms.length === 1 ? 3 : 1) : WORKDAY_PAGES)) { truncated = true; break; }
       let d: any;
       try {
         d = await getJson(`${api}/jobs`, { appliedFacets: {}, limit: 20, offset: page * 20, searchText });
@@ -401,7 +421,8 @@ function spreadWorkday(list: Source[]): Source[] {
 
 // Workday companies of one job type, or of every job type ("all"), for the slow background import.
 // A company in several job types keeps every job type's titles.
-export function workdayCompaniesFor(group: string): Source[] {
+export function workdayCompaniesFor(group: string, mode: Mode = "early"): Source[] {
+  if (mode === "hourly") return hourlySources.filter((s: Source) => s.ats === "workday");
   const groups = group === "all" ? ROLE_GROUP_NAMES : [group];
   const byToken = new Map<string, Source>();
   for (const g of groups) {
@@ -479,7 +500,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
 
   // All companies of a request are read at the same time (each Workday site still one request at a time)
   const handle = async (source: Source) => {
-    if (source.ats === "workday" && pausedFor(source) > 0) {
+    if (source.ats === "workday" && !slowTenants.has(tenantOf(source)) && pausedFor(source) > 0) {
       later(source);
       return;
     }
@@ -515,7 +536,7 @@ export async function importCompanyJobs(deps: Deps, dryRun = false, list?: Sourc
             if (!dryRun) await refreshCategory(key, categorize(job.title, table, rules));
             continue;
           }
-          if (tooOld(job) || rejected.has(key) || lookups >= (dryRun ? 5 : MAX_LOOKUPS)) continue;
+          if (tooOld(job) || rejected.has(key) || lookups >= (dryRun ? 5 : slowTenants.has(tenantOf(source)) ? SLOW_LOOKUPS : MAX_LOOKUPS)) continue;
           lookups++;
           try {
             Object.assign(job, await job.details());

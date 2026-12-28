@@ -8122,7 +8122,7 @@ app.post(
           jobTitle: jobData?.title ? String(jobData.title).slice(0, 120) : "",
         },
         success_url: `https://www.ypropel.com/postjob-success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `https://www.ypropel.com/postjob?payment=cancelled`,
+        cancel_url: `https://www.ypropel.com/PostJob?payment=cancelled`,
       });
 
       return res.json({ url: session.url, sessionId: session.id });
@@ -8186,8 +8186,8 @@ app.post(
         subscription_data: {
           metadata,
         },
-        success_url: `https://www.ypropel.com/postjob-success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `https://www.ypropel.com/postjob?payment=cancelled`,
+        success_url: `https://www.ypropel.com/subscription-success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `https://www.ypropel.com/subscription`,
       });
 
       return res.json({ url: session.url, sessionId: session.id });
@@ -8220,10 +8220,19 @@ app.post(
             ? await stripe.subscriptions.retrieve(session.subscription)
             : session.subscription;
 
-        const isActive =
-          session.payment_status === "paid" ||
-          sub?.status === "active" ||
-          sub?.status === "trialing";
+        // SECURITY: only the $249 employer plan, bought by this account, unlocks it.
+        // Any other paid checkout (credits, course, single post, student plan) does not.
+        const isOwnEmployerPlan =
+          session.mode === "subscription" &&
+          session.metadata?.subscriptionType === "company" &&
+          String(session.metadata?.userId || "") === String(userId);
+        if (!isOwnEmployerPlan) {
+          return res
+            .status(403)
+            .json({ error: "This payment is not for the Pipeline & Recruiting Plan on this account." });
+        }
+
+        const isActive = sub?.status === "active" || sub?.status === "trialing";
 
         if (!isActive) {
           return res.status(400).json({ error: "Subscription is not active yet" });

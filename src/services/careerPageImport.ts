@@ -9,12 +9,14 @@ import { query } from "../../db";
 import { categorize, primaryState, usLocation } from "./companyJobImport";
 
 type Ats = "eightfold" | "greenhouse" | "lever" | "ashby" | "workday";
-type Site = { ats: Ats; token: string; host: string; company: string };
+// search and facets come from the link, when it opens a filtered list (such as ?q=stock+associate&jobFamilyGroup=...)
+type Site = { ats: Ats; token: string; host: string; company: string; search: string; facets: Record<string, string[]> };
 type Level = "internship" | "entry_level" | "hourly" | "unstated" | "senior";
 type Place = { city: string | null; state: string | null };
 type Job = {
   id: string; title: string; url: string; location: string; place: Place | null; // place = null: not in the US
   mode: "Remote" | "Hybrid" | "Onsite"; postedAt: number | null; description: string; reqId: string;
+  postedLabel?: string; partTime?: boolean;
 };
 
 const DAY = 86400000;
@@ -25,23 +27,40 @@ const USER_AGENT = "YpropelJobBot/1.0 (+https://www.ypropel.com)";
 const INSURANCE = /\b(insurance|insurer|underwrit\w*|claims?|actuar\w*|reinsurance)\b/i;
 
 class UserError extends Error {} // a message meant for the admin page
-class Busy extends Error {} // the site asked us to slow down
+class Busy extends Error { constructor(public waitMs = WAIT_MS) { super(); } } // the site needs a pause
 class Gone extends Error {} // the job is closed
 
 // ---------- Job level, from the title ----------
 const NEW_GRAD = /\b((new|recent|college|university)[- ]+(college[- ]+)?grad(uate)?s?|graduate program|ncg)\b/i;
 const ENTRY = /\b(entry[- ]level|early[- ]career|junior|jr|apprentice(ship)?|trainee)\b/i;
-const HOURLY = /\b(part[- ]?time|seasonal|hourly|crew member|team member|cashier|barista|stocker|(sales|store|retail) associate)\b/i;
+const HOURLY = new RegExp("\\b(part[- ]?time|seasonal|hourly|crew|team member|cashier|barista|brand rep(resentative)?s?|key[- ]?(lead|holder)s?|" +
+  "(stock|sales|store|retail|warehouse|fulfillment|floor|fitting room|experience|overnight|replenishment) associate|sales floor|" +
+  "stocker|stocking|stock (team|crew|lead)|guest advocate|host(ess)?|server|busser|dishwasher|food runner|line cook|lifeguard|attendant|" +
+  "package handler|picker|packer|merchandise associate)\\b", "i");
+const NOT_HOURLY = /\b(manager|supervisor|director|principal|senior|sr|engineer|developer|software|analyst|architect|scientist|administrator|nurse)\b/i;
 const SENIOR = /\b(senior|sr|staff|principal|distinguished|lead|leader|director|head|manager|vp|vice president|chief|fellow|II|III|IV)\b/i;
 
 export function levelOf(title: string): Level {
   if (/\brecruiter\b/i.test(title) && !/\bintern\b/i.test(title)) return SENIOR.test(title) ? "senior" : "unstated";
   if (/\b(interns?|internships?|co-?op)\b/i.test(title)) return "internship";
   if (NEW_GRAD.test(title)) return "entry_level";
+  if (HOURLY.test(title) && !NOT_HOURLY.test(title)) return "hourly";
   if (SENIOR.test(title)) return "senior";
   if (ENTRY.test(title)) return "entry_level";
-  if (HOURLY.test(title)) return "hourly";
   return "unstated";
+}
+
+// Store and restaurant jobs get these categories ("Brand Representative" is a store job, not marketing)
+const HOURLY_CATEGORIES: [RegExp, ...string[]][] = [
+  [/\b(barista|crew|host(ess)?|server|busser|dishwasher|food|kitchen|cook)\b/i, "Food Service", "Retail"],
+  [/\b(warehouse|fulfillment|package|picker|packer|distribution)\b/i, "Warehouse & Fulfillment", "Retail"],
+  [/\b(lifeguard|recreation)\b/i, "Events & Recreation"],
+  [/\b(brand rep|key[- ]?(lead|holder)|stock|sales|store|retail|cashier|guest advocate|fitting room|merchandise|team member)/i, "Retail"],
+];
+function categoriesFor(title: string, jobType: string, table: any[]) {
+  const store = jobType === "hourly" && HOURLY_CATEGORIES.some(([pattern, ...names]) =>
+    pattern.test(title) && names.some((n) => table.some((c) => c.name.toLowerCase() === n.toLowerCase())));
+  return store ? categorize(title, table, HOURLY_CATEGORIES) : categorize(title, table);
 }
 
 // ---------- Text helpers ----------
@@ -92,8 +111,22 @@ const shortCompany = (name: string) =>
 
 // ---------- Requests ----------
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-const GAP: Partial<Record<Ats, number>> = { eightfold: 850, workday: 2500 }; // these sites refuse rapid requests
+const GAP: Partial<Record<Ats, number>> = { eightfold: 850 }; // refuses rapid requests
 const lastTurn = new Map<string, number>();
+
+// Workday lets one server make about 3 requests a minute, for all companies together, and then refuses everything
+// for about a minute. We stay within that: when the 3 are used, the admin page waits and continues by itself.
+const WORKDAY_PER_MINUTE = 3;
+const WORKDAY_MINUTE_MS = 62000;
+let workdayTurns: number[] = [];
+let workdayBlockedUntil = 0;
+function takeWorkdayTurn() {
+  const now = Date.now();
+  if (workdayBlockedUntil > now) throw new Busy(workdayBlockedUntil - now);
+  workdayTurns = workdayTurns.filter((t) => now - t < WORKDAY_MINUTE_MS);
+  if (workdayTurns.length >= WORKDAY_PER_MINUTE) throw new Busy(workdayTurns[0] + WORKDAY_MINUTE_MS - now);
+  workdayTurns.push(now);
+}
 
 async function getJson(site: Site, url: string, body?: object): Promise<any> {
   const gap = GAP[site.ats];
@@ -102,8 +135,13 @@ async function getJson(site: Site, url: string, body?: object): Promise<any> {
     lastTurn.set(site.host, at);
     await sleep(at - Date.now());
   }
+  if (site.ats === "workday") takeWorkdayTurn();
   const res = await safeFetch(url, body);
-  if (res.status === 429) throw new Busy();
+  if (res.status === 429) {
+    if (site.ats !== "workday") throw new Busy();
+    workdayBlockedUntil = Date.now() + WORKDAY_MINUTE_MS;
+    throw new Busy(WORKDAY_MINUTE_MS);
+  }
   if (res.status === 404 || res.status === 410) throw new Gone();
   if (!res.ok) throw new UserError(`${site.host} answered with an error (HTTP ${res.status}). It may be blocking automatic reading.`);
   try {
@@ -150,7 +188,7 @@ function siteFromLink(link: string): Site | null {
   try { u = new URL(link); } catch { return null; }
   const [first, second] = u.pathname.split("/").filter(Boolean);
   const make = (ats: Ats, token?: string | null, host = u.hostname): Site | null =>
-    token && /^[\w.%/-]+$/.test(token) ? { ats, token, host, company: nice(decodeURIComponent(token)) } : null;
+    token && /^[\w.%/-]+$/.test(token) ? { ats, token, host, company: nice(decodeURIComponent(token)), search: "", facets: {} } : null;
 
   if (/(^|\.)greenhouse\.io$/.test(u.hostname)) {
     if (first === "v1") return make("greenhouse", u.pathname.split("/")[3]);
@@ -162,7 +200,12 @@ function siteFromLink(link: string): Site | null {
   if (wd) {
     if (first === "wday") return null;
     const site = /^[a-z]{2}-[A-Z]{2}$/.test(first || "") ? second : first;
-    return site ? { ats: "workday", token: `${wd[1]}/${wd[2]}/${site}`, host: u.hostname, company: nice(wd[1]) } : null;
+    if (!site) return null;
+    // Workday filter ids are 32 letters and digits; anything else in the link is not a filter
+    const facets: Record<string, string[]> = {};
+    for (const [name, value] of u.searchParams) if (/^\w+$/.test(name) && /^[0-9a-f]{32}$/i.test(value)) (facets[name] ||= []).push(value);
+    return { ats: "workday", token: `${wd[1]}/${wd[2]}/${site}`, host: u.hostname, company: nice(wd[1]),
+      search: (u.searchParams.get("q") || "").trim().slice(0, 100), facets };
   }
   return null;
 }
@@ -173,7 +216,8 @@ export function siteFromHtml(link: string, html: string): Site | null {
   if (/eightfold/i.test(text)) {
     const domain = u.searchParams.get("domain") || text.match(/"domain"\s*:\s*"([a-z0-9.-]+\.[a-z]+)"/i)?.[1];
     const company = text.match(/"companyName"\s*:\s*"([^"]+)"/)?.[1];
-    if (domain) return { ats: "eightfold", token: domain, host: u.hostname, company: shortCompany(company || nice(domain.split(".")[0])) };
+    if (domain) return { ats: "eightfold", token: domain, host: u.hostname, company: shortCompany(company || nice(domain.split(".")[0])),
+      search: (u.searchParams.get("query") || "").trim().slice(0, 100), facets: {} };
   }
   const links = text.match(/https?:\/\/(?:[\w-]+\.)*(?:greenhouse\.io|lever\.co|ashbyhq\.com|myworkdayjobs\.com)\/[^\s"'<>\\)]*/g) || [];
   for (const l of links) {
@@ -275,24 +319,29 @@ const workdayApi = (site: Site) => {
   return `https://${site.host}/wday/cxs/${tenant}/${name}`;
 };
 
-type Page = { jobs: Job[]; total: number; last: boolean; size: number };
-async function readPage(site: Site, start: number): Promise<Page> {
+// partTimeId: the id of the "Part time" filter, on Workday sites that offer it
+type Page = { jobs: Job[]; total: number; last: boolean; size: number; partTimeId?: string };
+async function readPage(site: Site, start: number, partTime = ""): Promise<Page> {
   if (site.ats === "eightfold") {
     const d = (await getJson(site, `https://${site.host}/api/pcsx/search?domain=${encodeURIComponent(site.token)}` +
-      `&query=&location=United%20States&start=${start}&sort_by=timestamp`)).data;
+      `&query=${encodeURIComponent(site.search)}&location=United%20States&start=${start}&sort_by=timestamp`)).data;
     if (!Array.isArray(d?.positions)) throw new UserError(`${site.host} did not send a job list that can be read.`);
     const size = d.positions.length;
     return { jobs: d.positions.map((j: any) => eightfoldJob(site, j)), total: d.count || 0, size, last: !size || start + size >= d.count };
   }
   if (site.ats === "workday") {
-    const d = await getJson(site, `${workdayApi(site)}/jobs`, { appliedFacets: {}, limit: 20, offset: start, searchText: "" });
+    const d = await getJson(site, `${workdayApi(site)}/jobs`, { appliedFacets: partTime ? { ...site.facets, timeType: [partTime] } : site.facets, limit: 20, offset: start, searchText: site.search });
     const list = (d.jobPostings || []).filter((j: any) => j.externalPath);
     const size = (d.jobPostings || []).length;
-    return { total: d.total || 0, size, last: size < 20, jobs: list.map((j: any) => {
-      const several = /^\d+ locations$/i.test(j.locationsText || ""); // checked when the job itself is read
+    const partTimeId = (d.facets || []).find((f: any) => f.facetParameter === "timeType")?.values
+      ?.find((v: any) => /part[- ]?time/i.test(v.descriptor || ""))?.id;
+    return { total: d.total || 0, size, last: size < 20, partTimeId, jobs: list.map((j: any) => {
+      // "3 Locations" or nothing at all: checked when the job itself is read
+      const unclear = !j.locationsText || /^\d+ locations$/i.test(j.locationsText);
       return { id: j.externalPath, title: j.title, url: `https://${site.host}/${site.token.split("/")[2]}${j.externalPath}`,
-        ...(several ? { location: j.locationsText, place: { city: null, state: null } } : textPlace([j.locationsText || ""])),
-        mode: "Onsite", postedAt: workdayDate(j.postedOn), description: "", reqId: "" };
+        ...(unclear ? { location: j.locationsText || "Location is checked when adding", place: { city: null, state: null } } : textPlace([j.locationsText || ""])),
+        mode: "Onsite", postedAt: workdayDate(j.postedOn), postedLabel: /\+/.test(j.postedOn || "") ? j.postedOn : undefined,
+        description: "", reqId: "" };
     }) };
   }
   const jobs = await readBoard(site);
@@ -314,7 +363,7 @@ async function readJob(site: Site, id: string): Promise<Job> {
     return { id, title: info.title, url: info.externalUrl || `https://${site.host}/${site.token.split("/")[2]}${id}`,
       ...textPlace([info.location || "", ...(info.additionalLocations || [])], country ? /United States/i.test(country) : undefined),
       mode: modeOf(`${info.remoteType || ""} ${info.location || ""}`), postedAt: workdayDate(info.postedOn),
-      description: toText(info.jobDescription || ""), reqId: info.jobReqId || "" };
+      description: toText(info.jobDescription || ""), reqId: info.jobReqId || "", partTime: /part/i.test(info.timeType || "") };
   }
   const job = (await readBoard(site)).find((j) => j.id === id);
   if (!job) throw new Gone();
@@ -349,24 +398,31 @@ async function alreadySaved(site: Site, company: string, jobs: Job[]): Promise<M
 }
 
 // ---------- Scan and import ----------
-export async function scan(link: string, days: number, start: number) {
+// hourly: only part-time jobs are read where the site has that filter, because long store lists take very long otherwise.
+// partTime is that filter's id; the admin page sends it back with every next request.
+export async function scan(link: string, days: number, start: number, hourly = false, partTime = "") {
   const site = await findSite(link);
   const began = Date.now();
   const oldest = days ? began - days * DAY : 0;
   const out = { company: site.company, jobs: [] as object[], next: null as number | null, waitMs: 0, total: 0,
-    abroad: 0, undated: 0, insurance: 0 };
+    abroad: 0, undated: 0, insurance: 0, search: site.search, filters: Object.keys(site.facets).length,
+    perMinute: site.ats === "workday" ? WORKDAY_PER_MINUTE : 0, partTime };
   const found: Job[] = [];
   for (;;) {
     let page: Page;
     try {
-      page = await readPage(site, start);
+      page = await readPage(site, start, partTime);
+      if (hourly && !start && !partTime && page.partTimeId && !site.facets.timeType) {
+        out.partTime = partTime = page.partTimeId;
+        page = await readPage(site, start, partTime);
+      }
     } catch (err) {
       if (err instanceof Gone) throw new UserError("No job list was found at that link. Check that it opens the company's career page.");
       if (!(err instanceof Busy)) throw err;
-      Object.assign(out, { next: start, waitMs: WAIT_MS }); // the page waits, then continues from here
+      Object.assign(out, { next: start, waitMs: err.waitMs }); // the page waits, then continues from here
       break;
     }
-    out.total = page.total;
+    out.total = Math.max(out.total, page.total); // Workday gives the total with the first page only
     for (const j of page.jobs) {
       if (days && !j.postedAt) out.undated++;
       else if (days && j.postedAt! < oldest) continue;
@@ -381,12 +437,13 @@ export async function scan(link: string, days: number, start: number) {
     if (Date.now() - began > SCAN_BUDGET_MS) { out.next = start; break; }
   }
   const saved = await alreadySaved(site, site.company, found);
-  out.jobs = found.map((j) => ({ id: j.id, title: j.title, location: j.location, url: j.url, postedAt: j.postedAt,
+  out.jobs = found.map((j) => ({ id: j.id, title: j.title, location: j.location, url: j.url, postedAt: j.postedAt, postedLabel: j.postedLabel,
     level: levelOf(j.title), status: saved.has(j.id) ? (saved.get(j.id) ? "saved" : "hidden") : "new" }));
   return out;
 }
 
-export async function importJobs(link: string, companyName: string, ids: string[], userId: number) {
+// allHourly: the admin is importing hourly jobs, so every chosen job is saved as hourly whatever its title says
+export async function importJobs(link: string, companyName: string, ids: string[], userId: number, allHourly = false) {
   const site = await findSite(link);
   const company = companyName.trim() || site.company;
   const out = { added: [] as string[], already: [] as string[], skipped: [] as { id: string; title: string; reason: string }[],
@@ -395,14 +452,18 @@ export async function importJobs(link: string, companyName: string, ids: string[
   // Linked to a company profile only if one exists; this import never creates profiles
   const companyId = (await query(`SELECT id FROM companies WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1`, [company])).rows[0]?.id ?? null;
 
+  const before = await query(`SELECT source_job_id FROM jobs WHERE source_job_id = ANY($1::text[])`, [ids.map((id) => keyOf(site, id))]);
+  const savedKeys = new Set(before.rows.map((r: any) => r.source_job_id));
+
   for (let i = 0; i < ids.length; i++) {
+    if (savedKeys.has(keyOf(site, ids[i]))) { out.already.push(ids[i]); continue; } // no need to read it again
     let job: Job;
     try {
       job = await readJob(site, ids[i]);
     } catch (err: any) {
       if (err instanceof Busy) {
         out.remaining = ids.slice(i);
-        out.waitMs = WAIT_MS;
+        out.waitMs = err.waitMs;
         break;
       }
       out.skipped.push({ id: ids[i], title: "", reason: err instanceof Gone ? "the company has just closed it" : `could not be read (${err.message})` });
@@ -415,7 +476,10 @@ export async function importJobs(link: string, companyName: string, ids: string[
     if ((await alreadySaved(site, company, [job])).size) { out.already.push(ids[i]); continue; }
 
     const level = levelOf(job.title);
-    const cats = categorize(job.title, table);
+    // YPropel has three job types; jobs of other levels are filed under entry level
+    const jobType = allHourly || level === "hourly" || (level === "unstated" && job.partTime) ? "hourly"
+      : level === "internship" ? "internship" : "entry_level";
+    const cats = categoriesFor(job.title, jobType, table);
     try {
       await query(
         `INSERT INTO jobs
@@ -425,8 +489,7 @@ export async function importJobs(link: string, companyName: string, ids: string[
            $10,'United States',$11,$12,$13,'published',$14,'free',FALSE,$15)`,
         [job.title, job.description, cats[0].name, cats.map((c) => c.name), company, job.mode, salaryIn(job.description), job.url, userId,
          // posted_at is the day the job is added, because the jobs pages show and sort by it
-         // YPropel has three job types; jobs of other levels are filed under entry level
-         level === "internship" || level === "hourly" ? level : "entry_level",
+         jobType,
          job.place.state, job.place.city, keyOf(site, job.id), companyId, cats[0].pillar_slug]);
       out.added.push(ids[i]);
     } catch (err: any) {
@@ -468,12 +531,13 @@ export function registerCareerPageImport(router: Router, adminOnly: any) {
   };
   router.post("/career-page/scan", adminOnly, run((req) => {
     const days = [5, 15, 30].includes(Number(req.body?.days)) ? Number(req.body.days) : 0;
-    return scan(linkOf(req), days, Math.max(0, Math.floor(Number(req.body?.start)) || 0));
+    return scan(linkOf(req), days, Math.max(0, Math.floor(Number(req.body?.start)) || 0),
+      req.body?.hourly === true, /^[0-9a-f]{32}$/i.test(req.body?.partTime) ? req.body.partTime : "");
   }));
   router.post("/career-page/move-to-top", adminOnly, run((req) =>
     moveToTop(linkOf(req), (Array.isArray(req.body?.ids) ? req.body.ids : []).slice(0, 5000).map(String))));
   router.post("/career-page/import", adminOnly, run((req) => {
     const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).slice(0, 10).map(String);
-    return importJobs(linkOf(req), String(req.body?.company || ""), ids, req.user.userId);
+    return importJobs(linkOf(req), String(req.body?.company || ""), ids, req.user.userId, req.body?.hourly === true);
   }));
 }

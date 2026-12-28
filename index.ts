@@ -608,8 +608,103 @@ app.get(
 
 
 // ------- ADMIN EMAIL BROADCAST --------------------
+type PipelineEmailMember = {
+  id: number;
+  email: string;
+  name: string | null;
+  unsubscribed: boolean;
+};
+
+const splitTargetRoles = (value: unknown): string[] => {
+  let items: unknown[] = [];
+  if (Array.isArray(value)) {
+    items = value;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    try {
+      const parsed = trimmed.startsWith("[") ? JSON.parse(trimmed) : null;
+      items = Array.isArray(parsed) ? parsed : trimmed.split(/[,|;/]+/);
+    } catch {
+      items = trimmed.split(/[,|;/]+/);
+    }
+  }
+  return items.map((r) => String(r || "").trim().toLowerCase()).filter(Boolean);
+};
+
+// Members who joined one pipeline, matched the same way as the /pipeline page.
+// Returns null when the pipeline does not exist.
+async function getPipelineEmailMembers(
+  slug: string
+): Promise<PipelineEmailMember[] | null> {
+  const pillarRes = await query(
+    `SELECT slug, label, short_label, keywords
+     FROM pipeline_pillars
+     WHERE slug = $1 AND is_active = TRUE`,
+    [slug]
+  );
+  const pillar = pillarRes.rows[0];
+  if (!pillar) return null;
+
+  const matchValues = new Set(
+    [pillar.label, pillar.short_label, pillar.slug, ...(pillar.keywords || [])]
+      .filter(Boolean)
+      .map((v) => String(v).trim().toLowerCase())
+  );
+
+  const usersRes = await query(
+    `SELECT u.id, u.email, u.name, u.target_roles, u.target_role_other,
+            (COALESCE(p.marketing_emails_enabled, TRUE) = FALSE) AS unsubscribed
+     FROM users u
+     LEFT JOIN email_preferences p ON p.user_id = u.id
+     WHERE u.pipeline_opt_in IS TRUE
+       AND u.email IS NOT NULL
+       AND u.email <> ''
+     ORDER BY u.id`
+  );
+
+  return usersRes.rows
+    .filter((u: any) => {
+      const roles = splitTargetRoles(u.target_roles);
+      const other = String(u.target_role_other || "").trim().toLowerCase();
+      if (other) roles.push(other);
+      return roles.some((r) => matchValues.has(r));
+    })
+    .map((u: any) => ({
+      id: u.id,
+      email: u.email,
+      name: u.name,
+      unsubscribed: u.unsubscribed,
+    }));
+}
+
+// How many people a pipeline email would reach
+app.get(
+  "/admin/email/pipeline-audience",
+  authenticateToken,
+  asyncHandler(async (req: Request, res: Response) => {
+    if (!req.user?.isAdmin) {
+      return res.status(403).json({ error: "Admins only" });
+    }
+    const members = await getPipelineEmailMembers(String(req.query.slug || ""));
+    if (!members) return res.status(404).json({ error: "Pipeline not found" });
+
+    const unsubscribed = members.filter((m) => m.unsubscribed).length;
+    return res.json({
+      total: members.length,
+      unsubscribed,
+      willReceive: members.length - unsubscribed,
+    });
+  })
+);
+
+// Pipeline sends and tests have their own paths, so they can never fall back
+// to emailing every member.
 app.post(
-  "/admin/email/broadcast",
+  [
+    "/admin/email/broadcast",
+    "/admin/email/pipeline-broadcast",
+    "/admin/email/broadcast-test",
+  ],
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
     if (!req.user?.isAdmin) {
@@ -621,8 +716,11 @@ app.post(
       htmlBody,
       recipientEmails,
       jobId,
-      skipAlreadySent = true,
+      pipelineSlug,
     } = req.body;
+    const isPipelineSend = /\/pipeline-broadcast\/?$/i.test(req.path);
+    const isTest = /\/broadcast-test\/?$/i.test(req.path);
+    const skipAlreadySent = !isTest && (req.body.skipAlreadySent ?? true);
 
     if (!subject || !htmlBody) {
       return res.status(400).json({ error: "subject and htmlBody required" });
@@ -634,7 +732,10 @@ app.post(
         ? `${subject.trim()} [Job #${cleanJobId}]`
         : subject.trim();
 
-    const templateName = cleanJobId
+    // Pipeline sends skip only people who already got this same subject
+    const templateName = isPipelineSend
+      ? null
+      : cleanJobId
       ? `admin_targeted_job_${cleanJobId}`
       : Array.isArray(recipientEmails) && recipientEmails.length > 0
       ? "admin_targeted"
@@ -648,7 +749,18 @@ app.post(
 
     let usersResult;
 
-    if (cleanedEmails.length > 0) {
+    if (isTest) {
+      usersResult = await query(
+        `SELECT u.id, u.email, u.name FROM users u WHERE u.id = $1`,
+        [req.user.userId]
+      );
+    } else if (isPipelineSend) {
+      const members = await getPipelineEmailMembers(String(pipelineSlug || ""));
+      if (!members) {
+        return res.status(400).json({ error: "Choose a valid pipeline." });
+      }
+      usersResult = { rows: members.filter((m) => !m.unsubscribed) };
+    } else if (cleanedEmails.length > 0) {
       usersResult = await query(
         `SELECT u.id, u.email, u.name
          FROM users u
@@ -726,11 +838,18 @@ app.post(
 
         await sendEmail(user.email, finalSubject, finalHtml);
 
-        await query(
-          `INSERT INTO email_log (user_id, email, subject, template_name)
-           VALUES ($1, $2, $3, $4)`,
-          [user.id, user.email, finalSubject, templateName]
-        );
+        if (!isTest) {
+          await query(
+            `INSERT INTO email_log (user_id, email, subject, template_name)
+             VALUES ($1, $2, $3, $4)`,
+            [
+              user.id,
+              user.email,
+              finalSubject,
+              templateName ?? "admin_pipeline",
+            ]
+          );
+        }
 
         sent++;
       } catch (error) {

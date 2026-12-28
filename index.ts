@@ -1998,8 +1998,9 @@ app.get(
   authenticateToken,
   asyncHandler(async (req: Request, res: Response) => {
     const result = await query(
-      `SELECT id, name, email, title, university, graduation_year, major, experience_level, skills, company,
-        courses_completed, country, state, city, birthdate, volunteering_work, projects_completed, photo_url,
+      // No email or birthdate: every logged-in member can call this
+      `SELECT id, name, title, university, graduation_year, major, experience_level, skills, company,
+        courses_completed, country, state, city, volunteering_work, projects_completed, photo_url,
         target_roles, target_role_other,
         (resume_url IS NOT NULL AND resume_url <> '' AND COALESCE(resume_visible_to_employers, FALSE)) AS has_resume
       FROM users`
@@ -3213,10 +3214,10 @@ app.get(
      const circleName = (_req.query.circleName as string) || null;
 
     const  results = await query(
-       `SELECT sc.id, sc.name, sc.is_public, sc.created_at, sc.user_id AS created_by, u.name AS creator, u.email AS owner_email
+       `SELECT sc.id, sc.name, sc.is_public, sc.created_at, sc.user_id AS created_by, u.name AS creator
        FROM study_circles sc
        JOIN users u ON sc.user_id = u.id
-       WHERE ($1::text IS NULL OR u.email ILIKE '%' || $1 || '%')
+       WHERE ($1::text IS NULL OR LOWER(u.email) = LOWER(TRIM($1)))
          AND ($2::text IS NULL OR sc.name ILIKE '%' || $2 || '%')
        ORDER BY sc.created_at DESC`,
       [ownerEmail, circleName]
@@ -3224,7 +3225,7 @@ app.get(
 
       //  Get members for circles (same as before)
     const memberResults = await query(
-      `SELECT scm.circle_id, u.email
+      `SELECT scm.circle_id, scm.user_id, u.name, u.email
        FROM study_circle_members scm
        JOIN users u ON scm.user_id = u.id`
     );
@@ -3236,7 +3237,6 @@ app.get(
       is_public: boolean;
       creator: string;
       created_by: number; // ✅ Important for permission checks
-       owner_email: string;   // for search circles by member email
       members: string[];
     }>();
 
@@ -3247,7 +3247,15 @@ app.get(
 
     memberResults.rows.forEach(member => {
       if (circleMap.has(member.circle_id)) {
-        circleMap.get(member.circle_id)!.members.push(member.email);
+        // Other members show by name. Your own email stays, because the page
+        // uses it to tell which circles you joined.
+        circleMap
+          .get(member.circle_id)!
+          .members.push(
+            Number(member.user_id) === Number(_req.user?.userId)
+              ? member.email
+              : member.name || "YPropel Member"
+          );
       }
     });
 
@@ -3352,7 +3360,8 @@ app.post(
 
 
 // ----------------- SEARCH USERS -----------------
-// 🔍 Search users by name or email (case-insensitive)
+// 🔍 Search users by name, or by their full email address (case-insensitive).
+// Emails are never returned.
 
 app.get("/users/search", authenticateToken, async (req: Request, res: Response): Promise<void> => {
   const queryParam = req.query.query;
@@ -3364,10 +3373,10 @@ app.get("/users/search", authenticateToken, async (req: Request, res: Response):
 
   try {
     const results = await query(
-      `SELECT id, name, email FROM users
-       WHERE LOWER(name) LIKE LOWER($1) OR LOWER(email) LIKE LOWER($1)
+      `SELECT id, name, university FROM users
+       WHERE LOWER(name) LIKE LOWER($1) OR LOWER(email) = LOWER($2)
        LIMIT 10`,
-      [`%${queryParam}%`]
+      [`%${queryParam}%`, queryParam.trim()]
     );
 
     res.json(results.rows);
@@ -3380,9 +3389,31 @@ app.get("/users/search", authenticateToken, async (req: Request, res: Response):
 //------------
 
 // --- Public/ Employer pipeline pool read route for members opted into company pipelines
+// Visitors and members get a preview with nothing that identifies a candidate.
+// Employers see profiles they can save to a pool. Names and resume links are only
+// for admins and premium employers (others see them after saving a candidate).
+// Set PIPELINE_NAMES_PREMIUM_ONLY to false to show names to every employer.
+const PIPELINE_NAMES_PREMIUM_ONLY = true;
+
+async function getPipelineAccess(
+  req: Request
+): Promise<"preview" | "employer" | "full"> {
+  if (await isPremiumEmployer(req)) return "full";
+  const userId = req.user?.userId;
+  if (!userId) return "preview";
+  const r = await query(
+    `SELECT (account_type = 'employer'
+             OR EXISTS (SELECT 1 FROM companies c WHERE c.user_id = users.id)) AS is_employer
+     FROM users WHERE id = $1`,
+    [userId]
+  );
+  return r.rows[0]?.is_employer === true ? "employer" : "preview";
+}
+
 app.get(
   "/users/pipeline-candidates",
-  asyncHandler(async (_req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
+    const access = await getPipelineAccess(req);
     const result = await query(
       `SELECT
          id,
@@ -3407,7 +3438,32 @@ app.get(
        ORDER BY updated_at DESC NULLS LAST, id DESC`
     );
 
-    res.json(result.rows);
+    res.set("Cache-Control", "private, no-store");
+    const candidates = result.rows.map((c: any, index: number) => {
+      if (access === "preview") {
+        return {
+          id: -(index + 1), // not the real member id
+          major: c.major,
+          major_other: c.major_other,
+          experience_level: c.experience_level,
+          state: c.state,
+          country: c.country,
+          pipeline_opt_in: true,
+          target_roles: c.target_roles,
+          target_role_other: c.target_role_other,
+        };
+      }
+      const { resume_url, name, photo_url, ...rest } = c;
+      const showName = access === "full" || !PIPELINE_NAMES_PREMIUM_ONLY;
+      return {
+        ...rest,
+        has_resume: Boolean(resume_url),
+        ...(showName ? { name, photo_url } : {}),
+        ...(access === "full" ? { resume_url } : {}),
+      };
+    });
+
+    res.json({ access, candidates });
   })
 );
 app.get(

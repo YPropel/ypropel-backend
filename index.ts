@@ -52,6 +52,12 @@ import {
   canAccessMiniCourse,
 } from "./src/routes/aiResumeTailor";
 import { createShopBulkRouter, ensureShopTables } from "./src/routes/shopBulkImport";
+import {
+  backfillSubscriptions,
+  ensureMemberActivityTables,
+  getMemberActivityReport,
+  recordSubscription,
+} from "./src/services/memberActivity";
 
 
 
@@ -5724,6 +5730,7 @@ app.get(
       newMembersRes,
       dailySignupsRes,
       membersRes,
+      activity,
     ] = await Promise.all([
       // 1) All-time + rolling 7d / 30d member totals (excluding admin & bot accounts)
       query(
@@ -5779,6 +5786,19 @@ app.get(
          ORDER BY created_at DESC NULLS LAST, id DESC`,
         [scope, from, to, search, excludedEmails]
       ),
+
+      // 5) Resume button clicks, free tries and subscriptions.
+      //    If this part fails, the rest of the report still loads.
+      getMemberActivityReport({
+        from,
+        to,
+        tzOffset: Number(req.query.tzOffset ?? 0),
+        memberFilterSql: `LOWER(COALESCE(email, '')) <> ALL($1::text[]) AND ${NON_BOT_MEMBER_SQL}`,
+        excludedEmails,
+      }).catch((err) => {
+        console.error("Member activity report failed:", err);
+        return null;
+      }),
     ]);
 
     const t = totalsRes.rows[0] || {};
@@ -5796,6 +5816,7 @@ app.get(
         last30DaysMembers: t.last_30d_members ?? 0,
       },
       dailySignups: dailySignupsRes.rows,
+      activity,
     });
   })
 );
@@ -8322,6 +8343,11 @@ app.post(
 
           const isActive = subscription.status === "active" || subscription.status === "trialing";
 
+          // For the admin report only: a problem here must not block the member's access
+          await recordSubscription(userId, subscription).catch((err) =>
+            console.error("Failed to record subscription for the report:", err)
+          );
+
           // Determine subscription type from metadata
           const subscriptionType = subscription.metadata?.subscriptionType || "student";
 
@@ -8638,6 +8664,9 @@ app.use("/ai-resume", createAiResumeRouter({ openai, stripe, authenticateToken }
 ensureAiResumeTables().catch((err) =>
   console.error("Failed to create AI resume tables:", err)
 );
+ensureMemberActivityTables()
+  .then(() => backfillSubscriptions(stripe))
+  .catch((err) => console.error("Failed to set up member activity tracking:", err));
 //=====================================================================
 //------------------ Shop: bulk add affiliate products ------------------
 app.use("/admin/shop", createShopBulkRouter({ authenticateToken }));

@@ -2,6 +2,7 @@
 // AI Resume Tailoring routes  (mounted at /ai-resume)
 //
 //   GET  /ai-resume/status            -> what the member can use right now
+//   POST /ai-resume/click             -> count a click on the Tailor button (admin report)
 //   POST /ai-resume/tailor            -> upload resume + jobId, get tailored
 //                                        resume, gap analysis, interview guide
 //   POST /ai-resume/download          -> confirmed resume as .docx or .pdf
@@ -22,6 +23,7 @@ import rateLimit from "express-rate-limit";
 import OpenAI from "openai";
 import { query, pool } from "../../db";
 import { getOrCreateStripeCustomer } from "../services/stripeAccount";
+import { recordTailorClick } from "../services/memberActivity";
 import {
   extractResumeText,
   buildJobText,
@@ -280,6 +282,16 @@ export function createAiResumeRouter(deps: {
     authenticateToken,
     wrap(async (req, res) => {
       res.json(await getStatus(req.user!.userId, !!req.user!.isAdmin));
+    })
+  );
+
+  // ---- a member clicked "Tailor My Resume to This Job" ----
+  router.post(
+    "/click",
+    authenticateToken,
+    wrap(async (req, res) => {
+      await recordTailorClick(req.user!.userId, req.body?.jobId);
+      res.status(204).end();
     })
   );
 

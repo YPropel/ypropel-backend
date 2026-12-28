@@ -21,6 +21,7 @@ import multer from "multer";
 import rateLimit from "express-rate-limit";
 import OpenAI from "openai";
 import { query, pool } from "../../db";
+import { getOrCreateStripeCustomer } from "../services/stripeAccount";
 import {
   extractResumeText,
   buildJobText,
@@ -392,15 +393,7 @@ export function createAiResumeRouter(deps: {
       if (!user) return res.status(404).json({ error: "User not found" });
 
       // Always attach a Stripe customer so the webhook can find this member later
-      let customerId = user.stripe_customer_id;
-      if (!customerId) {
-        const customer = await stripe.customers.create({
-          email: user.email || undefined,
-          metadata: { userId: String(user.id) },
-        });
-        customerId = customer.id;
-        await query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2", [customerId, user.id]);
-      }
+      const customerId = await getOrCreateStripeCustomer(stripe, user);
 
       // Optional same-site page to come back to (e.g. "/freelance"); never an outside URL
       const rawReturn = String(req.body?.returnPath || "");

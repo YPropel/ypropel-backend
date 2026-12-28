@@ -30,6 +30,13 @@ import { getJobRecommendationsForUser } from "./src/services/jobRecommendations"
 import { importCompanyJobs, companiesFor } from "./src/services/companyJobImport";
 import { registerSlowWorkdayRoutes } from "./src/services/slowWorkdayImport";
 import { registerCareerjetRoutes } from "./src/services/careerjet";
+import {
+  OLD_SUBSCRIPTION_MESSAGE,
+  endOldAccountSubscription,
+  findUserIdForSubscription,
+  getOrCreateStripeCustomer,
+  isMissingInStripe,
+} from "./src/services/stripeAccount";
 const FRONTEND_BASE_URL =
   process.env.FRONTEND_BASE_URL || "https://ypropel.com";
 
@@ -7929,10 +7936,19 @@ async function cancelUserSubscription(userId: number, requestedType?: string) {
     };
   }
 
-  const canceledSubscription = await stripe.subscriptions.update(
-    String(subscriptionId),
-    { cancel_at_period_end: true }
-  );
+  let canceledSubscription;
+  try {
+    canceledSubscription = await stripe.subscriptions.update(
+      String(subscriptionId),
+      { cancel_at_period_end: true }
+    );
+  } catch (err) {
+    // Subscription from the previous Stripe account: end it on YPropel
+    if (isMissingInStripe(err) && (await endOldAccountSubscription(userId, String(subscriptionId)))) {
+      return { status: 200, body: { success: true, message: OLD_SUBSCRIPTION_MESSAGE } };
+    }
+    throw err;
+  }
 
   if (subscriptionType === "company") {
     await query(
@@ -8040,6 +8056,10 @@ app.post(
         subscription: canceledSubscription,
       });
     } catch (error: any) {
+      // Subscription from the previous Stripe account: end it on YPropel
+      if (isMissingInStripe(error) && (await endOldAccountSubscription(userId, String(subscriptionId)))) {
+        return res.json({ success: true, message: OLD_SUBSCRIPTION_MESSAGE });
+      }
       console.error("Stripe cancellation error:", error);
       return res.status(500).json({ error: error?.message || "Failed to cancel subscription" });
     }
@@ -8077,19 +8097,7 @@ app.post(
       }
 
       const user = userResult.rows[0];
-      let customerId = user.stripe_customer_id;
-
-      if (!customerId) {
-        const customer = await stripe.customers.create({
-          email: user.email || undefined,
-          metadata: { userId: String(user.id) },
-        });
-        customerId = customer.id;
-        await pool.query(
-          "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
-          [customerId, user.id]
-        );
-      }
+      const customerId = await getOrCreateStripeCustomer(stripe, user);
 
       const session = await stripe.checkout.sessions.create({
         mode: "payment",
@@ -8148,19 +8156,7 @@ app.post(
       }
 
       const user = userResult.rows[0];
-      let customerId = user.stripe_customer_id;
-
-      if (!customerId) {
-        const customer = await stripe.customers.create({
-          email: user.email || undefined,
-          metadata: { userId: String(user.id) },
-        });
-        customerId = customer.id;
-        await pool.query(
-          "UPDATE users SET stripe_customer_id = $1 WHERE id = $2",
-          [customerId, user.id]
-        );
-      }
+      const customerId = await getOrCreateStripeCustomer(stripe, user);
 
       const metadata = {
         subscriptionType: "company",
@@ -8308,20 +8304,13 @@ app.post(
         case "customer.subscription.updated":
         case "customer.subscription.deleted":
           const subscription = event.data.object as Stripe.Subscription;
-          const customerId = subscription.customer as string;
+          const userId = await findUserIdForSubscription(subscription);
 
-          // Lookup user by Stripe customer ID
-          const userResult = await query(
-            "SELECT id FROM users WHERE stripe_customer_id = $1",
-            [customerId]
-          );
-
-          if (userResult.rows.length === 0) {
-            console.warn(`User not found for customer ID: ${customerId}`);
+          if (userId === null) {
+            console.warn(`User not found for customer ID: ${subscription.customer}`);
             break;
           }
 
-          const userId = userResult.rows[0].id;
           const isActive = subscription.status === "active" || subscription.status === "trialing";
 
           // Determine subscription type from metadata

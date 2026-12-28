@@ -326,20 +326,26 @@ async function readJob(site: Site, id: string): Promise<Job> {
 const keyOf = (site: Site, id: string) => `link:${site.ats}:${site.token}:${id}`;
 const REQ = /^[A-Z]{1,4}-?\d{5,}$/i;
 
-async function alreadySaved(site: Site, company: string, jobs: Job[]): Promise<Set<string>> {
-  if (!jobs.length) return new Set();
+// Job id -> true if students can see it, false if it is on YPropel but hidden
+async function alreadySaved(site: Site, company: string, jobs: Job[]): Promise<Map<string, boolean>> {
+  const saved = new Map<string, boolean>();
+  if (!jobs.length) return saved;
   const reqs = jobs.map((j) => j.reqId).filter((r) => REQ.test(r));
   const { rows } = await query(
-    `SELECT source_job_id, apply_url FROM jobs
+    `SELECT source_job_id, apply_url, is_active FROM jobs
      WHERE source_job_id = ANY($1::text[]) OR apply_url = ANY($2::text[])
         OR (LOWER(TRIM(company)) = LOWER(TRIM($3)) AND apply_url LIKE '%myworkdayjobs.com%'
             AND substring(apply_url from '_([A-Za-z]{1,4}-?[0-9]{5,})(-[0-9]+)?/?$') = ANY($4::text[]))`,
     [jobs.map((j) => keyOf(site, j.id)), jobs.map((j) => j.url), company, reqs]);
-  const keys = new Set(rows.map((r: any) => r.source_job_id));
-  const urls = new Set(rows.map((r: any) => r.apply_url));
   // The same job may have been imported earlier from the company's Workday page
-  const saved = rows.map((r: any) => /myworkdayjobs\.com/.test(r.apply_url || "") ? r.apply_url.match(/_([A-Za-z]{1,4}-?\d{5,})(-\d+)?\/?$/)?.[1] : null);
-  return new Set(jobs.filter((j) => keys.has(keyOf(site, j.id)) || urls.has(j.url) || (REQ.test(j.reqId) && saved.includes(j.reqId))).map((j) => j.id));
+  const reqOf = (url: string) =>
+    /myworkdayjobs\.com/.test(url || "") ? url.match(/_([A-Za-z]{1,4}-?\d{5,})(-\d+)?\/?$/)?.[1] : undefined;
+  for (const j of jobs) {
+    const same = rows.filter((r: any) => r.source_job_id === keyOf(site, j.id) || r.apply_url === j.url ||
+      (REQ.test(j.reqId) && reqOf(r.apply_url) === j.reqId));
+    if (same.length) saved.set(j.id, same.some((r: any) => r.is_active));
+  }
+  return saved;
 }
 
 // ---------- Scan and import ----------
@@ -376,14 +382,15 @@ export async function scan(link: string, days: number, start: number) {
   }
   const saved = await alreadySaved(site, site.company, found);
   out.jobs = found.map((j) => ({ id: j.id, title: j.title, location: j.location, url: j.url, postedAt: j.postedAt,
-    level: levelOf(j.title), saved: saved.has(j.id) }));
+    level: levelOf(j.title), status: saved.has(j.id) ? (saved.get(j.id) ? "saved" : "hidden") : "new" }));
   return out;
 }
 
 export async function importJobs(link: string, companyName: string, ids: string[], userId: number) {
   const site = await findSite(link);
   const company = companyName.trim() || site.company;
-  const out = { added: 0, already: 0, skipped: [] as string[], remaining: [] as string[], waitMs: 0 };
+  const out = { added: [] as string[], already: [] as string[], skipped: [] as { id: string; title: string; reason: string }[],
+    remaining: [] as string[], waitMs: 0 };
   const table = (await query(`SELECT name, pillar_slug FROM job_categories`)).rows;
   // Linked to a company profile only if one exists; this import never creates profiles
   const companyId = (await query(`SELECT id FROM companies WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1`, [company])).rows[0]?.id ?? null;
@@ -398,30 +405,47 @@ export async function importJobs(link: string, companyName: string, ids: string[
         out.waitMs = WAIT_MS;
         break;
       }
-      out.skipped.push(err instanceof Gone ? "A job that has just closed" : `A job that could not be read: ${err.message}`);
+      out.skipped.push({ id: ids[i], title: "", reason: err instanceof Gone ? "the company has just closed it" : `could not be read (${err.message})` });
       continue;
     }
-    if (!job.place) { out.skipped.push(`${job.title}: not in the US`); continue; }
-    if (INSURANCE.test(job.title)) { out.skipped.push(`${job.title}: insurance job`); continue; }
-    if (!job.description) { out.skipped.push(`${job.title}: no description`); continue; }
-    if ((await alreadySaved(site, company, [job])).size) { out.already++; continue; }
+    const skip = (reason: string) => out.skipped.push({ id: ids[i], title: job.title, reason });
+    if (!job.place) { skip("not in the US"); continue; }
+    if (INSURANCE.test(job.title)) { skip("insurance job"); continue; }
+    if (!job.description) { skip("the company gave no description"); continue; }
+    if ((await alreadySaved(site, company, [job])).size) { out.already.push(ids[i]); continue; }
 
     const level = levelOf(job.title);
     const cats = categorize(job.title, table);
-    await query(
-      `INSERT INTO jobs
-        (title, description, category, categories, company, location, salary, apply_url, posted_by, posted_at, is_active,
-         expires_at, job_type, country, state, city, source_job_id, status, company_id, plan_type, is_featured, pillar_slug)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($10::timestamptz, NOW()),TRUE,NOW() + INTERVAL '30 days',
-         $11,'United States',$12,$13,$14,'published',$15,'free',FALSE,$16)`,
-      [job.title, job.description, cats[0].name, cats.map((c) => c.name), company, job.mode, salaryIn(job.description), job.url, userId,
-       job.postedAt ? new Date(job.postedAt).toISOString() : null,
-       // YPropel has three job types; jobs of other levels are filed under entry level
-       level === "internship" || level === "hourly" ? level : "entry_level",
-       job.place.state, job.place.city, keyOf(site, job.id), companyId, cats[0].pillar_slug]);
-    out.added++;
+    try {
+      await query(
+        `INSERT INTO jobs
+          (title, description, category, categories, company, location, salary, apply_url, posted_by, posted_at, is_active,
+           expires_at, job_type, country, state, city, source_job_id, status, company_id, plan_type, is_featured, pillar_slug)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),TRUE,NOW() + INTERVAL '30 days',
+           $10,'United States',$11,$12,$13,'published',$14,'free',FALSE,$15)`,
+        [job.title, job.description, cats[0].name, cats.map((c) => c.name), company, job.mode, salaryIn(job.description), job.url, userId,
+         // posted_at is the day the job is added, because the jobs pages show and sort by it
+         // YPropel has three job types; jobs of other levels are filed under entry level
+         level === "internship" || level === "hourly" ? level : "entry_level",
+         job.place.state, job.place.city, keyOf(site, job.id), companyId, cats[0].pillar_slug]);
+      out.added.push(ids[i]);
+    } catch (err: any) {
+      // One job the database refuses does not stop the others, and the admin sees why
+      console.error(`Could not save ${job.title}:`, err);
+      skip(`could not be saved (${err.message})`);
+    }
   }
   return out;
+}
+
+// Jobs added earlier through this import get today's date, so they show at the top of the jobs pages
+export async function moveToTop(link: string, ids: string[]) {
+  const site = await findSite(link);
+  const res = await query(
+    `UPDATE jobs SET posted_at = NOW() WHERE is_active = TRUE AND source_job_id = ANY($1::text[]) RETURNING source_job_id`,
+    [ids.map((id) => keyOf(site, id))]);
+  const moved = new Set(res.rows.map((r: any) => r.source_job_id));
+  return { moved: ids.filter((id) => moved.has(keyOf(site, id))) };
 }
 
 export function registerCareerPageImport(router: Router, adminOnly: any) {
@@ -446,6 +470,8 @@ export function registerCareerPageImport(router: Router, adminOnly: any) {
     const days = [5, 15, 30].includes(Number(req.body?.days)) ? Number(req.body.days) : 0;
     return scan(linkOf(req), days, Math.max(0, Math.floor(Number(req.body?.start)) || 0));
   }));
+  router.post("/career-page/move-to-top", adminOnly, run((req) =>
+    moveToTop(linkOf(req), (Array.isArray(req.body?.ids) ? req.body.ids : []).slice(0, 5000).map(String))));
   router.post("/career-page/import", adminOnly, run((req) => {
     const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).slice(0, 10).map(String);
     return importJobs(linkOf(req), String(req.body?.company || ""), ids, req.user.userId);
